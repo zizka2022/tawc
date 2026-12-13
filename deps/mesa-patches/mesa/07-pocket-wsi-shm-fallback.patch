@@ -1,0 +1,562 @@
+From: pocket
+Origin: own
+
+wl_shm fallback for the custom gfxstream WSI.
+
+05-tawc-vulkan-wsi.patch presents only through `tawc_gfxstream`, which
+only the tawc compositor offers. A compositor that runs as a tawc client
+itself (the Omarchy/Hyprland session nests one) has no such global, so
+vkCreateSwapchainKHR failed there.
+
+Without `tawc_gfxstream` (or with TAWC_WSI_SHM=1), the swapchain uses
+plain device-local images instead of AHB ColorBuffers. vkQueuePresentKHR
+copies the image into a host-visible buffer (gfxstream's blob mapping),
+waits, and copies the pixels into a wl_shm buffer: ABGR8888 when the
+compositor offers it, else swizzled into ARGB8888 (X* for opaque
+swapchains). Same idea as Mesa's MESA_VK_WSI_DEBUG=sw path.
+
+All GPU work still runs in the tawc app process; only pixels cross into
+the client.
+
+The registry state now lives in the swapchain: its listeners outlive
+swapchain creation, so a stack copy was read after return.
+
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
+@@ -18,6 +18,9 @@
+  */
+ 
+ #include <pthread.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ #include <wayland-client.h>
+ 
+ #include <algorithm>
+@@ -192,6 +195,19 @@
+ 
+ struct registry_state {
+     struct tawc_gfxstream* tawc = nullptr;
++    // pocket: wl_shm, for compositors without tawc_gfxstream (a nested
++    // compositor running as a tawc client). See "wl_shm fallback" below.
++    struct wl_shm* shm = nullptr;
++    bool shm_abgr8888 = false;
++};
++
++void shm_format(void* data, struct wl_shm* /*shm*/, uint32_t format) {
++    auto* st = static_cast<registry_state*>(data);
++    if (format == WL_SHM_FORMAT_ABGR8888) st->shm_abgr8888 = true;
++}
++
++const struct wl_shm_listener kShmListener = {
++    shm_format,
+ };
+ 
+ void registry_global(void* data, struct wl_registry* registry, uint32_t name,
+@@ -200,6 +216,10 @@
+     if (!std::strcmp(interface, "tawc_gfxstream")) {
+         st->tawc = static_cast<struct tawc_gfxstream*>(
+             wl_registry_bind(registry, name, &tawc_gfxstream_interface, 1));
++    } else if (!std::strcmp(interface, "wl_shm") && !st->shm) {
++        st->shm = static_cast<struct wl_shm*>(
++            wl_registry_bind(registry, name, &wl_shm_interface, 1));
++        wl_shm_add_listener(st->shm, &kShmListener, st);
+     }
+ }
+ 
+@@ -229,6 +249,15 @@
+     VirtGpuResourcePtr blob;
+ };
+ 
++// pocket: one wl_shm buffer of the fallback path. Heap-allocated so the
++// wl_buffer listener's data pointer stays put.
++struct shm_slot {
++    struct wl_buffer* buffer = nullptr;
++    void* map = nullptr;
++    size_t size = 0;
++    bool busy = false;
++};
++
+ struct gfxstream_vk_swapchain {
+     struct vk_object_base base;
+ 
+@@ -252,6 +281,22 @@
+     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+     std::vector<gfxstream_vk_swapchain_image> images;
++
++    // pocket: wl_shm fallback state, used when `tawc` is null.
++    struct wl_shm* shm = nullptr;  // owned
++    uint32_t shm_format = WL_SHM_FORMAT_ARGB8888;
++    bool shm_swizzle = true;  // RGBA -> BGRA while copying
++    std::vector<struct shm_slot*> shm_slots;
++    VkCommandPool cmd_pool = VK_NULL_HANDLE;
++    uint32_t cmd_pool_family = UINT32_MAX;
++    VkCommandBuffer cmd = VK_NULL_HANDLE;
++    VkBuffer readback = VK_NULL_HANDLE;
++    VkDeviceMemory readback_memory = VK_NULL_HANDLE;
++    void* readback_map = nullptr;
++    bool readback_coherent = false;
++    VkDeviceSize readback_size = 0;
++    // Outlives creation: the registry and wl_shm listeners point at it.
++    registry_state regst;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(gfxstream_vk_swapchain, base, VkSwapchainKHR,
+@@ -471,6 +516,192 @@
+     return VK_SUCCESS;
+ }
+ 
++// pocket: the wl_shm fallback renders into plain device-local images and
++// reads each presented one back, so no host ColorBuffer is needed.
++VkResult allocate_plain_image(gfxstream_vk_device* device,
++                              const VkSwapchainCreateInfoKHR* createInfo,
++                              gfxstream_vk_swapchain_image* out) {
++    out->image = VK_NULL_HANDLE;
++    out->memory = VK_NULL_HANDLE;
++    out->colorbuffer_id = 0;
++    out->wl_buffer = nullptr;
++    out->acquired = false;
++
++    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
++    const VkPhysicalDevice phys_handle =
++        gfxstream_vk_physical_device_to_handle(device->physical_device);
++
++    VkImageCreateInfo imageInfo = {};
++    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++    imageInfo.imageType = VK_IMAGE_TYPE_2D;
++    imageInfo.format = createInfo->imageFormat;
++    imageInfo.extent.width = createInfo->imageExtent.width;
++    imageInfo.extent.height = createInfo->imageExtent.height;
++    imageInfo.extent.depth = 1;
++    imageInfo.mipLevels = 1;
++    imageInfo.arrayLayers =
++        createInfo->imageArrayLayers > 0 ? createInfo->imageArrayLayers : 1;
++    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
++    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
++    imageInfo.usage = createInfo->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    imageInfo.sharingMode = createInfo->imageSharingMode;
++    imageInfo.queueFamilyIndexCount = createInfo->queueFamilyIndexCount;
++    imageInfo.pQueueFamilyIndices = createInfo->pQueueFamilyIndices;
++    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++
++    VkResult res = gfxstream_vk_CreateImage(device_handle, &imageInfo, nullptr, &out->image);
++    if (res != VK_SUCCESS) {
++        mesa_loge("tawc_wsi: shm: CreateImage failed: %d", res);
++        return res;
++    }
++
++    VkMemoryRequirements memReqs = {};
++    gfxstream_vk_GetImageMemoryRequirements(device_handle, out->image, &memReqs);
++    VkPhysicalDeviceMemoryProperties memProps = {};
++    gfxstream_vk_GetPhysicalDeviceMemoryProperties(phys_handle, &memProps);
++    uint32_t memType = UINT32_MAX;
++    for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
++        if (!(memReqs.memoryTypeBits & (1u << i))) continue;
++        if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++            memType = i;
++            break;
++        }
++    }
++    if (memType == UINT32_MAX) {
++        mesa_loge("tawc_wsi: shm: no DEVICE_LOCAL memory type (memoryTypeBits=0x%x)",
++                  memReqs.memoryTypeBits);
++        gfxstream_vk_DestroyImage(device_handle, out->image, nullptr);
++        out->image = VK_NULL_HANDLE;
++        return VK_ERROR_INITIALIZATION_FAILED;
++    }
++
++    VkMemoryAllocateInfo allocInfo = {};
++    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    allocInfo.allocationSize = memReqs.size;
++    allocInfo.memoryTypeIndex = memType;
++    res = gfxstream_vk_AllocateMemory(device_handle, &allocInfo, nullptr, &out->memory);
++    if (res == VK_SUCCESS) {
++        res = gfxstream_vk_BindImageMemory(device_handle, out->image, out->memory, 0);
++    }
++    if (res != VK_SUCCESS) {
++        mesa_loge("tawc_wsi: shm: image memory failed: %d", res);
++        if (out->memory) gfxstream_vk_FreeMemory(device_handle, out->memory, nullptr);
++        gfxstream_vk_DestroyImage(device_handle, out->image, nullptr);
++        out->memory = VK_NULL_HANDLE;
++        out->image = VK_NULL_HANDLE;
++        return res;
++    }
++    return VK_SUCCESS;
++}
++
++// Host-visible buffer each presented image is copied into. The memory
++// reaches the chroot through gfxstream's blob mapping (alwaysBlob).
++VkResult create_readback(gfxstream_vk_device* device, gfxstream_vk_swapchain* sc) {
++    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
++    const VkPhysicalDevice phys_handle =
++        gfxstream_vk_physical_device_to_handle(device->physical_device);
++    sc->readback_size = (VkDeviceSize)sc->extent.width * sc->extent.height * 4;
++
++    VkBufferCreateInfo bufInfo = {};
++    bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    bufInfo.size = sc->readback_size;
++    bufInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    VkResult res = device->vk.dispatch_table.CreateBuffer(device_handle, &bufInfo, nullptr, &sc->readback);
++    if (res != VK_SUCCESS) return res;
++
++    VkMemoryRequirements memReqs = {};
++    device->vk.dispatch_table.GetBufferMemoryRequirements(device_handle, sc->readback, &memReqs);
++    VkPhysicalDeviceMemoryProperties memProps = {};
++    gfxstream_vk_GetPhysicalDeviceMemoryProperties(phys_handle, &memProps);
++    // Prefer cached (fast CPU reads), then coherent, then any host-visible.
++    uint32_t memType = UINT32_MAX;
++    int best = -1;
++    for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
++        if (!(memReqs.memoryTypeBits & (1u << i))) continue;
++        const VkMemoryPropertyFlags f = memProps.memoryTypes[i].propertyFlags;
++        if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
++        const int score = ((f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 2 : 0) +
++                          ((f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? 1 : 0);
++        if (score > best) {
++            best = score;
++            memType = i;
++        }
++    }
++    if (memType == UINT32_MAX) {
++        mesa_loge("tawc_wsi: shm: no HOST_VISIBLE memory type for readback");
++        return VK_ERROR_INITIALIZATION_FAILED;
++    }
++    sc->readback_coherent =
++        memProps.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++    VkMemoryAllocateInfo allocInfo = {};
++    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    allocInfo.allocationSize = memReqs.size;
++    allocInfo.memoryTypeIndex = memType;
++    res = gfxstream_vk_AllocateMemory(device_handle, &allocInfo, nullptr, &sc->readback_memory);
++    if (res != VK_SUCCESS) return res;
++    res = device->vk.dispatch_table.BindBufferMemory(device_handle, sc->readback, sc->readback_memory, 0);
++    if (res != VK_SUCCESS) return res;
++    return device->vk.dispatch_table.MapMemory(device_handle, sc->readback_memory, 0, VK_WHOLE_SIZE, 0,
++                                  &sc->readback_map);
++}
++
++void shm_buffer_release(void* data, struct wl_buffer* /*wl_buffer*/) {
++    static_cast<shm_slot*>(data)->busy = false;
++}
++
++const struct wl_buffer_listener kShmBufferListener = {
++    shm_buffer_release,
++};
++
++shm_slot* create_shm_slot(gfxstream_vk_swapchain* sc) {
++    const int32_t stride = (int32_t)sc->extent.width * 4;
++    const size_t size = (size_t)stride * sc->extent.height;
++    int fd = memfd_create("tawc-wsi-shm", MFD_CLOEXEC);
++    if (fd < 0) return nullptr;
++    if (ftruncate(fd, (off_t)size) < 0) {
++        close(fd);
++        return nullptr;
++    }
++    void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (map == MAP_FAILED) {
++        close(fd);
++        return nullptr;
++    }
++    struct wl_shm_pool* pool = wl_shm_create_pool(sc->shm, fd, (int32_t)size);
++    close(fd);
++    auto* slot = new shm_slot();
++    slot->map = map;
++    slot->size = size;
++    slot->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)sc->extent.width,
++                                             (int32_t)sc->extent.height, stride, sc->shm_format);
++    wl_shm_pool_destroy(pool);
++    wl_buffer_add_listener(slot->buffer, &kShmBufferListener, slot);
++    return slot;
++}
++
++void destroy_shm_state(gfxstream_vk_device* device, gfxstream_vk_swapchain* sc) {
++    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
++    for (shm_slot* slot : sc->shm_slots) {
++        if (slot->buffer) wl_buffer_destroy(slot->buffer);
++        if (slot->map) munmap(slot->map, slot->size);
++        delete slot;
++    }
++    sc->shm_slots.clear();
++    if (sc->readback_map) device->vk.dispatch_table.UnmapMemory(device_handle, sc->readback_memory);
++    if (sc->readback) device->vk.dispatch_table.DestroyBuffer(device_handle, sc->readback, nullptr);
++    if (sc->readback_memory) gfxstream_vk_FreeMemory(device_handle, sc->readback_memory, nullptr);
++    if (sc->cmd_pool) device->vk.dispatch_table.DestroyCommandPool(device_handle, sc->cmd_pool, nullptr);
++    sc->readback_map = nullptr;
++    sc->readback = VK_NULL_HANDLE;
++    sc->readback_memory = VK_NULL_HANDLE;
++    sc->cmd_pool = VK_NULL_HANDLE;
++    sc->cmd = VK_NULL_HANDLE;
++    if (sc->shm) wl_shm_destroy(sc->shm);
++    sc->shm = nullptr;
++}
++
+ void free_swapchain_image(gfxstream_vk_device* device, gfxstream_vk_swapchain_image* img) {
+     if (img->wl_buffer) {
+         wl_buffer_destroy(img->wl_buffer);
+@@ -542,13 +773,38 @@
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+ 
+-    registry_state regst;
++    registry_state& regst = sc->regst;
+     wl_registry_add_listener(sc->registry, &kRegistryListener, &regst);
+     wl_display_roundtrip_queue(sc->display, sc->queue);
+     sc->tawc = regst.tawc;
+-    if (!sc->tawc) {
++    // pocket: wl_shm fallback. A compositor that is itself a tawc client
++    // (a nested Hyprland, say) has no tawc_gfxstream, so present by
++    // reading each image back into a wl_shm buffer. TAWC_WSI_SHM=1 forces
++    // it on the tawc compositor too, for comparison.
++    const char* force_shm = getenv("TAWC_WSI_SHM");
++    const bool use_shm = !sc->tawc || (force_shm && !std::strcmp(force_shm, "1"));
++    if (use_shm && regst.shm) {
++        if (sc->tawc) {
++            tawc_gfxstream_destroy(sc->tawc);
++            sc->tawc = nullptr;
++        }
++        sc->shm = regst.shm;
++        regst.shm = nullptr;
++        wl_display_roundtrip_queue(sc->display, sc->queue);  // wl_shm.format events
++        // R8G8B8A8 in memory is DRM/wl_shm ABGR8888; without it, swizzle
++        // into ARGB8888, which every compositor supports.
++        const bool opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++        sc->shm_swizzle = !regst.shm_abgr8888;
++        sc->shm_format = sc->shm_swizzle
++                             ? (opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888)
++                             : (opaque ? WL_SHM_FORMAT_XBGR8888 : WL_SHM_FORMAT_ABGR8888);
++    } else if (regst.shm) {
++        wl_shm_destroy(regst.shm);
++        regst.shm = nullptr;
++    }
++    if (!sc->tawc && !sc->shm) {
+         mesa_loge(
+-            "tawc_wsi: compositor doesn't advertise tawc_gfxstream. "
++            "tawc_wsi: compositor advertises neither tawc_gfxstream nor wl_shm. "
+             "This bridge build needs the tawc compositor.");
+         wl_registry_destroy(sc->registry);
+         wl_proxy_wrapper_destroy(sc->display_wrapper);
+@@ -564,11 +820,17 @@
+ 
+     sc->images.resize(image_count);
+     for (uint32_t i = 0; i < image_count; i++) {
+-        VkResult res = allocate_swapchain_image(device, pCreateInfo, &sc->images[i]);
++        VkResult res = sc->shm ? allocate_plain_image(device, pCreateInfo, &sc->images[i])
++                               : allocate_swapchain_image(device, pCreateInfo, &sc->images[i]);
++        if (res == VK_SUCCESS && sc->shm && i == image_count - 1) {
++            res = create_readback(device, sc);
++            if (res != VK_SUCCESS) mesa_loge("tawc_wsi: shm: readback buffer failed: %d", res);
++        }
+         if (res != VK_SUCCESS) {
+-            for (uint32_t j = 0; j < i; j++) free_swapchain_image(device, &sc->images[j]);
++            for (uint32_t j = 0; j <= i; j++) free_swapchain_image(device, &sc->images[j]);
+             sc->images.clear();
+-            tawc_gfxstream_destroy(sc->tawc);
++            destroy_shm_state(device, sc);
++            if (sc->tawc) tawc_gfxstream_destroy(sc->tawc);
+             wl_registry_destroy(sc->registry);
+             wl_proxy_wrapper_destroy(sc->display_wrapper);
+             wl_event_queue_destroy(sc->queue);
+@@ -590,6 +852,7 @@
+ 
+     for (auto& img : sc->images) free_swapchain_image(device, &img);
+     sc->images.clear();
++    destroy_shm_state(device, sc);
+ 
+     if (sc->tawc) tawc_gfxstream_destroy(sc->tawc);
+     if (sc->registry) wl_registry_destroy(sc->registry);
+@@ -731,6 +994,142 @@
+ 
+ }  // anonymous namespace
+ 
++namespace {
++
++// pocket: wl_shm fallback present. Copies swapchain image `idx` into the
++// readback buffer on `queue`, waits, and copies the pixels into a free
++// wl_shm buffer. Returns the buffer to attach, or null on failure.
++struct wl_buffer* shm_present_buffer(VkQueue _queue, gfxstream_vk_swapchain* sc, uint32_t idx) {
++    VK_FROM_HANDLE(gfxstream_vk_queue, queue, _queue);
++    gfxstream_vk_device* device = sc->device;
++    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
++
++    const uint32_t family = queue->vk.queue_family_index;
++    if (sc->cmd_pool && sc->cmd_pool_family != family) {
++        device->vk.dispatch_table.DestroyCommandPool(device_handle, sc->cmd_pool, nullptr);
++        sc->cmd_pool = VK_NULL_HANDLE;
++        sc->cmd = VK_NULL_HANDLE;
++    }
++    if (!sc->cmd_pool) {
++        VkCommandPoolCreateInfo poolInfo = {};
++        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++        poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++        poolInfo.queueFamilyIndex = family;
++        if (device->vk.dispatch_table.CreateCommandPool(device_handle, &poolInfo, nullptr, &sc->cmd_pool) !=
++            VK_SUCCESS) {
++            sc->cmd_pool = VK_NULL_HANDLE;
++            return nullptr;
++        }
++        sc->cmd_pool_family = family;
++        VkCommandBufferAllocateInfo cbInfo = {};
++        cbInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++        cbInfo.commandPool = sc->cmd_pool;
++        cbInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        cbInfo.commandBufferCount = 1;
++        if (device->vk.dispatch_table.AllocateCommandBuffers(device_handle, &cbInfo, &sc->cmd) != VK_SUCCESS) {
++            sc->cmd = VK_NULL_HANDLE;
++            return nullptr;
++        }
++    }
++
++    const VkImage image = sc->images[idx].image;
++    VkCommandBuffer cmd = sc->cmd;
++    device->vk.dispatch_table.ResetCommandBuffer(cmd, 0);
++    VkCommandBufferBeginInfo begin = {};
++    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    if (device->vk.dispatch_table.BeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return nullptr;
++
++    VkImageMemoryBarrier toSrc = {};
++    toSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    toSrc.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    toSrc.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    toSrc.image = image;
++    toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    device->vk.dispatch_table.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                                    &toSrc);
++
++    VkBufferImageCopy region = {};
++    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    region.imageExtent = {sc->extent.width, sc->extent.height, 1};
++    device->vk.dispatch_table.CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                      sc->readback, 1, &region);
++
++    VkImageMemoryBarrier toPresent = toSrc;
++    toPresent.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    toPresent.dstAccessMask = 0;
++    toPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    VkBufferMemoryBarrier toHost = {};
++    toHost.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    toHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    toHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    toHost.buffer = sc->readback;
++    toHost.size = VK_WHOLE_SIZE;
++    device->vk.dispatch_table.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                    VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                    0, 0, nullptr, 1, &toHost, 1, &toPresent);
++    if (device->vk.dispatch_table.EndCommandBuffer(cmd) != VK_SUCCESS) return nullptr;
++
++    VkSubmitInfo submit = {};
++    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
++    submit.commandBufferCount = 1;
++    submit.pCommandBuffers = &cmd;
++    if (gfxstream_vk_QueueSubmit(_queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) return nullptr;
++    if (gfxstream_vk_QueueWaitIdle(_queue) != VK_SUCCESS) return nullptr;
++    if (!sc->readback_coherent) {
++        VkMappedMemoryRange range = {};
++        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++        range.memory = sc->readback_memory;
++        range.size = VK_WHOLE_SIZE;
++        device->vk.dispatch_table.InvalidateMappedMemoryRanges(device_handle, 1, &range);
++    }
++
++    // A wl_shm buffer the compositor has released; make one when all are
++    // busy (bounded), waiting on the compositor as a last resort.
++    const size_t kMaxSlots = sc->images.size() + 2;
++    shm_slot* slot = nullptr;
++    for (int attempt = 0; attempt < 3 && !slot; attempt++) {
++        wl_display_dispatch_queue_pending(sc->display, sc->queue);
++        for (shm_slot* s : sc->shm_slots) {
++            if (!s->busy) {
++                slot = s;
++                break;
++            }
++        }
++        if (!slot && sc->shm_slots.size() < kMaxSlots) {
++            slot = create_shm_slot(sc);
++            if (!slot) return nullptr;
++            sc->shm_slots.push_back(slot);
++        }
++        if (!slot && wl_display_roundtrip_queue(sc->display, sc->queue) < 0) break;
++    }
++    if (!slot) return nullptr;
++
++    const size_t bytes = std::min<size_t>(slot->size, sc->readback_size);
++    if (!sc->shm_swizzle) {
++        std::memcpy(slot->map, sc->readback_map, bytes);
++    } else {
++        const uint32_t* src = static_cast<const uint32_t*>(sc->readback_map);
++        uint32_t* dst = static_cast<uint32_t*>(slot->map);
++        for (size_t i = 0, n = bytes / 4; i < n; i++) {
++            const uint32_t px = src[i];  // bytes R,G,B,A -> B,G,R,A
++            dst[i] = (px & 0xff00ff00u) | ((px & 0xffu) << 16) | ((px >> 16) & 0xffu);
++        }
++    }
++    slot->busy = true;
++    return slot->buffer;
++}
++
++}  // anonymous namespace
++
+ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
+     VkQueue _queue, const VkPresentInfoKHR* pPresentInfo) {
+     if (pPresentInfo->waitSemaphoreCount > 0) {
+@@ -761,21 +1160,36 @@
+         }
+         gfxstream_vk_swapchain_image& img = sc->images[idx];
+ 
+-        if (img.wl_buffer) {
+-            wl_buffer_destroy(img.wl_buffer);
+-            img.wl_buffer = nullptr;
+-        }
+-        img.wl_buffer = tawc_gfxstream_create_buffer(
+-            sc->tawc, img.colorbuffer_id, sc->extent.width, sc->extent.height,
+-            drm_fourcc_from_vk(sc->format));
+-        if (!img.wl_buffer) {
+-            overall = VK_ERROR_OUT_OF_HOST_MEMORY;
+-            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_HOST_MEMORY;
+-            continue;
++        struct wl_buffer* attach = nullptr;
++        if (sc->shm) {
++            attach = shm_present_buffer(_queue, sc, idx);
++            // The pixels are in the wl_shm buffer now; the image is free.
++            pthread_mutex_lock(&sc->mutex);
++            img.acquired = false;
++            pthread_mutex_unlock(&sc->mutex);
++            if (!attach) {
++                overall = VK_ERROR_OUT_OF_HOST_MEMORY;
++                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_HOST_MEMORY;
++                continue;
++            }
++        } else {
++            if (img.wl_buffer) {
++                wl_buffer_destroy(img.wl_buffer);
++                img.wl_buffer = nullptr;
++            }
++            img.wl_buffer = tawc_gfxstream_create_buffer(
++                sc->tawc, img.colorbuffer_id, sc->extent.width, sc->extent.height,
++                drm_fourcc_from_vk(sc->format));
++            if (!img.wl_buffer) {
++                overall = VK_ERROR_OUT_OF_HOST_MEMORY;
++                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_HOST_MEMORY;
++                continue;
++            }
++            wl_buffer_add_listener(img.wl_buffer, &kBufferListener, &img);
++            attach = img.wl_buffer;
+         }
+-        wl_buffer_add_listener(img.wl_buffer, &kBufferListener, &img);
+ 
+-        wl_surface_attach(sc->surface, img.wl_buffer, 0, 0);
++        wl_surface_attach(sc->surface, attach, 0, 0);
+         wl_surface_damage_buffer(sc->surface, 0, 0, sc->extent.width, sc->extent.height);
+ 
+         // Request a frame callback before committing; in FIFO mode we
