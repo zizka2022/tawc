@@ -87,6 +87,13 @@ jobs:
           key: tawc-${{ hashFiles('rust-toolchain.toml', 'deps/deps.list', '**/Cargo.lock', 'gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts') }}
           restore-keys: tawc-
 
+      # The cache holds all of deps/, tracked patch files included, and its
+      # restore overwrites the checkout: a changed patch would be built from
+      # the cached copy (the patch sentinel then matches the old hash). Put
+      # the tracked files back; the vendored trees are untracked and stay.
+      - name: Tracked deps/ files from the checkout
+        run: git -c safe.directory="$PWD" checkout -- deps
+
       - name: Android SDK + NDK
         run: |
           mkdir -p "$ANDROID_HOME/cmdline-tools"
