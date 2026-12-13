@@ -1,4 +1,5 @@
-# Debug APK for on-device testing (arm64, tawcroot, libhybris + cpu graphics).
+# Debug APK for on-device testing (arm64, tawcroot). Graphics: libhybris (the default
+# backend), the gfxstream bridge (experimental, opt in per launch) and cpu.
 # Mirrors the F-Droid recipe (fdroid/me.phie.tawc.yml): Debian trixie, same host
 # packages, NDK and Rust pins. Builds the debug variant so the exec broker is included.
 name: build-apk
@@ -6,6 +7,10 @@ name: build-apk
 on:
   push:
   workflow_dispatch:
+    inputs:
+      graphics:
+        description: "-PtawcGraphics (libhybris stays the default backend whenever it is listed)"
+        default: libhybris,gfxstream,cpu
 
 # The job only reads the repo; the token can't push or change settings.
 permissions:
@@ -29,6 +34,8 @@ jobs:
       NDK_VERSION: 27.2.12479018
       CMDLINE_TOOLS_ZIP: commandlinetools-linux-13114758_latest.zip
       CARGO_TERM_COLOR: always
+      # Push builds have no inputs; they take the same default.
+      TAWC_GRAPHICS: ${{ inputs.graphics || 'libhybris,gfxstream,cpu' }}
       # SHA-256 of the certificate in DEBUG_KEYSTORE_B64; builds signed with anything
       # else can't install over earlier ones, so the Checksum step enforces it.
       DEBUG_CERT_SHA256: 1d023213c6fa11f51455508f595ddbd80a906d761e85dc9f21738c017d911afd
@@ -96,6 +103,10 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup show active-toolchain || rustup toolchain install
           command -v cargo-ndk || cargo install cargo-ndk --version 4.1.2 --locked
+          # Mesa's gfxstream-vk Rust bindings (notes/building.md).
+          if [[ ",$TAWC_GRAPHICS," == *,gfxstream,* ]]; then
+            command -v bindgen || cargo install bindgen-cli --locked
+          fi
 
       - name: Debug signing key
         env:
@@ -125,7 +136,7 @@ jobs:
           export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
           ./gradlew --no-daemon --stacktrace assembleDebug \
             -PtawcAbis=arm64-v8a -PtawcXwayland=true \
-            -PtawcGraphics=libhybris,cpu -PtawcMethods=tawcroot \
+            -PtawcGraphics="$TAWC_GRAPHICS" -PtawcMethods=tawcroot \
             -PtawcBootstrapPackages=false
 
       - name: Remove signing key
@@ -159,6 +170,13 @@ jobs:
             echo "::error::APK signed with $signer, expected $DEBUG_CERT_SHA256"
             exit 1
           fi
+          if [[ ",$TAWC_GRAPHICS," == *,gfxstream,* ]]; then
+            for f in lib/arm64-v8a/libgfxstream_backend.so \
+                     assets/mesa-gfxstream/arm64-v8a/libvulkan_gfxstream.so \
+                     assets/mesa-gfxstream/arm64-v8a/gfxstream_vk_icd.json; do
+              unzip -l *.apk "$f" > /dev/null || { echo "::error::$f missing from the APK"; exit 1; }
+            done
+          fi
           df -h /
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -176,5 +194,5 @@ jobs:
           ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest \
             --tests 'me.phie.tawc.install.RootfsAutostartTest' \
             -PtawcAbis=arm64-v8a -PtawcXwayland=true \
-            -PtawcGraphics=libhybris,cpu -PtawcMethods=tawcroot \
+            -PtawcGraphics="$TAWC_GRAPHICS" -PtawcMethods=tawcroot \
             -PtawcBootstrapPackages=false
