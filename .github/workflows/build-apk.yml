@@ -46,6 +46,7 @@ jobs:
           df -h /
 
       - name: Host packages
+        # python3-mako/-yaml/-packaging: Mesa's build (gfxstream-vk guest ICD).
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
@@ -61,7 +62,8 @@ jobs:
             libx11-dev libx11-xcb-dev libxcb1-dev \
             gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu libc6-arm64-cross \
-            linux-libc-dev-arm64-cross
+            linux-libc-dev-arm64-cross \
+            python3-mako python3-yaml python3-packaging
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
