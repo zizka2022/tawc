@@ -59,6 +59,7 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
@@ -154,6 +155,8 @@ pub struct TawcState {
     /// Cursor presentation state. Android draws the pointer sprite; this
     /// tracks what was last pushed to the Activity's `PointerIcon`.
     pub cursor: crate::cursor::State,
+    /// Surface whose `confine_pointer` holds the Android pointer capture.
+    pub pointer_capture: crate::pointer_capture::CaptureState,
 
     /// GTK3 broken menus workaround.
     ///
@@ -360,6 +363,8 @@ impl TawcState {
         // returned state has no Drop impl — the global lives for the
         // lifetime of the Display.
         CursorShapeManagerState::new::<Self>(&dh);
+        // confine_pointer -> Android pointer capture (pointer_capture.rs).
+        PointerConstraintsState::new::<Self>(&dh);
 
         dh.create_global::<Self, AndroidWlegl, ()>(2, ());
         // v2 adds show_input_panel/hide_input_panel, which bring back or
@@ -390,6 +395,7 @@ impl TawcState {
             active_popup_grab: None,
             mouse_attached: false,
             cursor: crate::cursor::State::new(),
+            pointer_capture: Default::default(),
             pointer_location: Point::from((0.0, 0.0)),
             pointer_focus: None,
             gtk3_broken_menus_workaround: crate::gtk3_menus_workaround::State::new(

@@ -185,7 +185,7 @@ fn clear_pointer_focus_for_host(data: &mut TawcState, activity_id: &ActivityId) 
     }
 }
 
-fn host_for_surface(data: &TawcState, surface: &WlSurface) -> Option<ActivityId> {
+pub(crate) fn host_for_surface(data: &TawcState, surface: &WlSurface) -> Option<ActivityId> {
     if let Some(host) = data.desktop.host_for_surface(surface) {
         return Some(host);
     }
@@ -1277,6 +1277,9 @@ fn handle_surface_event(
         SurfaceEvent::FullscreenChanged { activity_id, fullscreen } => {
             data.set_host_fullscreen(&activity_id, fullscreen);
             data.needs_render = true;
+        }
+        SurfaceEvent::PointerCaptureReleased { activity_id } => {
+            crate::pointer_capture::released(data, &activity_id);
         }
         SurfaceEvent::BackPressed { activity_id } => {
             handle_back_pressed(data, &activity_id);

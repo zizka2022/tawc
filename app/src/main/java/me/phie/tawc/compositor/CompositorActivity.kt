@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.phie.tawc.Settings
 import java.io.File
+import kotlin.math.hypot
 
 /**
  * Hosts the Rust Wayland compositor on a SurfaceView. All interaction
@@ -75,6 +76,13 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
     private var keySideButtons = 0
     private var lastPointerX = 0f
     private var lastPointerY = 0f
+    /** A client confines the pointer to this window (pointer_capture.rs):
+     *  hold Android's pointer capture while the window has focus. */
+    private var captureWanted = false
+    /** Pointer position while captured, in surfaceView pixels. Captured
+     *  mice report relative motion; it moves this, clamped to the view. */
+    private var capturedX = 0f
+    private var capturedY = 0f
 
     /** Ends a touchpad scroll gesture with an `axis_stop` frame. */
     private val scrollStopRunnable = Runnable {
@@ -158,6 +166,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.isFocusableInTouchMode = true
         surfaceView.requestFocus()
         surfaceView.setOnTouchListener { _, event -> dispatchTouchToCompositor(event) }
+        surfaceView.setOnCapturedPointerListener { _, event -> dispatchCapturedPointer(event) }
         applyCompositorFullscreen(NativeBridge.fullscreenForActivity(activityId))
         registerBackCallback()
 
@@ -257,6 +266,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
             inputDebug = Log.isLoggable(INPUT_TAG, Log.DEBUG)
             DexMetaKey.capture(this)
             applyCompositorFullscreen(compositorFullscreen)
+            if (captureWanted && !surfaceView.hasPointerCapture()) surfaceView.requestPointerCapture()
             // Copies made in other apps don't fire the clip-changed
             // listener while we're backgrounded (Android 10+); catch up.
             ClipboardBridge.syncOnWindowFocusGained()
@@ -448,6 +458,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
     private inner class TawcSurfaceView(context: Context) : SurfaceView(context) {
         override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
             logInput("keyDown", event)
+            releaseCaptureOnCtrlAlt(event)
             if (event.repeatCount == 0 && isPasteShaped(event)) {
                 ClipboardBridge.syncOnInput()
             }
@@ -627,6 +638,82 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
 
+    /** Confine the mouse to this window, or let it go. While captured,
+     *  Android draws no cursor and DeX ignores the screen edges (taskbar,
+     *  caption); the client draws its own cursor where we report it. */
+    fun setPointerCaptureFromCompositor(capture: Boolean) {
+        if (!initialized) return
+        captureWanted = capture
+        if (capture) {
+            capturedX = lastPointerX
+            capturedY = lastPointerY
+            if (hasWindowFocus()) surfaceView.requestPointerCapture()
+        } else if (surfaceView.hasPointerCapture()) {
+            surfaceView.releasePointerCapture()
+        }
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        if (!initialized || hasCapture || !captureWanted) return
+        // Android ended it (Ctrl+Alt below, focus lost): the mouse is free
+        // again, so end the client's confinement rather than grab it back.
+        captureWanted = false
+        NativeBridge.nativeOnPointerCaptureReleased(activityId)
+    }
+
+    /** Ctrl+Alt hands a captured mouse back to Android, as in VM viewers. */
+    private fun releaseCaptureOnCtrlAlt(event: KeyEvent) {
+        if (!surfaceView.hasPointerCapture()) return
+        val ctrlAlt = when (event.keyCode) {
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> event.isAltPressed
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> event.isCtrlPressed
+            else -> false
+        }
+        if (ctrlAlt) surfaceView.releasePointerCapture()
+    }
+
+    /**
+     * Mouse events while captured. Motion is relative
+     * (`SOURCE_MOUSE_RELATIVE`, raw and unaccelerated); it moves
+     * [capturedX]/[capturedY] inside the window and goes out as ordinary
+     * absolute motion, so the confined client needs no relative-pointer
+     * support. Buttons and wheel are handled as for an uncaptured mouse.
+     */
+    private fun dispatchCapturedPointer(event: MotionEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+        var dx = event.x
+        var dy = event.y
+        for (i in 0 until event.historySize) {
+            dx += event.getHistoricalX(i)
+            dy += event.getHistoricalY(i)
+        }
+        if (dx != 0f || dy != 0f) {
+            // Mild acceleration: raw counts feel slow across a big monitor.
+            val gain = (1f + hypot(dx, dy) / CAPTURE_ACCEL_PX).coerceAtMost(CAPTURE_MAX_GAIN)
+            capturedX = (capturedX + dx * gain).coerceIn(0f, (surfaceView.width - 1).coerceAtLeast(0).toFloat())
+            capturedY = (capturedY + dy * gain).coerceIn(0f, (surfaceView.height - 1).coerceAtLeast(0).toFloat())
+            lastPointerX = capturedX
+            lastPointerY = capturedY
+            NativeBridge.nativeOnPointerEvent(
+                activityId, POINTER_KIND_MOTION, capturedX, capturedY,
+                0, false, 0f, 0f, false, false, event.eventTime,
+            )
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> sendPointerScroll(event, capturedX, capturedY)
+            MotionEvent.ACTION_CANCEL -> {
+                motionButtons = 0
+                emitMouseButtons(capturedX, capturedY, event.eventTime)
+            }
+            else -> {
+                motionButtons = event.buttonState
+                emitMouseButtons(capturedX, capturedY, event.eventTime)
+            }
+        }
+        return true
+    }
+
     /** Apply a cursor the compositor derived from the client's cursor
      *  request. Android draws the sprite; TAWC never renders one itself. */
     fun setPointerIconFromCompositor(icon: PointerIcon) {
@@ -728,7 +815,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun sendPointerScroll(event: MotionEvent) {
+    private fun sendPointerScroll(event: MotionEvent, x: Float = event.x, y: Float = event.y) {
         var vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
         var hscroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
         if (vscroll == 0f && hscroll == 0f) return
@@ -743,7 +830,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
             hscroll = hscroll.coerceIn(-1f, 1f)
         }
         NativeBridge.nativeOnPointerEvent(
-            activityId, POINTER_KIND_AXIS, event.x, event.y,
+            activityId, POINTER_KIND_AXIS, x, y,
             0, false, vscroll, hscroll, fromTouchpad, false, event.eventTime,
         )
         surfaceView.removeCallbacks(scrollStopRunnable)
@@ -1013,6 +1100,10 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
 
         // NativeBridge.nativeOnPointerEvent `kind` values.
         private const val POINTER_KIND_MOTION = 0
+        /** Captured-mouse acceleration: gain grows by 1 per this many raw
+         *  counts in one event, up to [CAPTURE_MAX_GAIN]. */
+        private const val CAPTURE_ACCEL_PX = 12f
+        private const val CAPTURE_MAX_GAIN = 3f
         private const val POINTER_KIND_BUTTON = 1
         private const val POINTER_KIND_AXIS = 2
 

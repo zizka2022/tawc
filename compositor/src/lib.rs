@@ -30,6 +30,7 @@ mod wlegl;
 mod clipboard;
 mod compositor;
 mod cursor;
+mod pointer_capture;
 mod desktop;
 mod render;
 mod scale;
@@ -693,6 +694,17 @@ pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnActivit
     host::send_surface_event(SurfaceEvent::FullscreenChanged { activity_id, fullscreen });
 }
 
+/// Android ended the Activity's pointer capture (Ctrl+Alt, focus lost).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnPointerCaptureReleased(
+    mut env: JNIEnv,
+    _class: JClass,
+    activity_id: JString,
+) {
+    let activity_id = jstring_to_id(&mut env, activity_id);
+    host::send_surface_event(SurfaceEvent::PointerCaptureReleased { activity_id });
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnBackPressed(
     mut env: JNIEnv,
@@ -1185,6 +1197,21 @@ pub fn set_pointer_icon_from_native(activity_id: &str, shape: &str) {
             "setPointerIcon",
             "(Ljava/lang/String;Ljava/lang/String;)V",
             &[(&id_jstr).into(), (&shape_jstr).into()],
+        )?;
+        Ok(())
+    });
+}
+
+/// Reverse-JNI: capture (or release) the Android mouse in one compositor
+/// Activity, for a client confining the pointer (pointer_capture.rs).
+pub fn set_pointer_capture_from_native(activity_id: &str, capture: bool) {
+    with_native_bridge("setPointerCapture", |env, class| {
+        let id_jstr = env.new_string(activity_id)?;
+        env.call_static_method(
+            class,
+            "setPointerCapture",
+            "(Ljava/lang/String;Z)V",
+            &[(&id_jstr).into(), JValue::Bool(capture as u8)],
         )?;
         Ok(())
     });

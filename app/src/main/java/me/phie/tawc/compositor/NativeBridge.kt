@@ -231,6 +231,10 @@ object NativeBridge {
     /** Let the compositor consume Android Back using Wayland window state. */
     external fun nativeOnBackPressed(activityId: String)
 
+    /** The Activity's pointer capture ended without the client asking
+     *  (Ctrl+Alt, focus lost): end the client's pointer confinement. */
+    external fun nativeOnPointerCaptureReleased(activityId: String)
+
     /** Forward a hardware key event from the focused compositor view. Returns
      *  false when the key is intentionally unmapped so Android can continue
      *  normal system handling (Back, volume, media keys, etc.). */
@@ -444,6 +448,20 @@ object NativeBridge {
             val service = serviceRef?.get() ?: return@post
             service.setWindowFullscreen(activityId, fullscreen)
             service.getActivity(activityId)?.setFullscreenFromCompositor(fullscreen)
+        }
+    }
+
+    /**
+     * Called from native when a client confines the pointer to its surface
+     * (`zwp_pointer_constraints_v1.confine_pointer`), or ends that. The
+     * Activity captures the mouse: Android hides its cursor and the screen
+     * edges stop reacting (DeX taskbar, window caption).
+     */
+    @JvmStatic
+    fun setPointerCapture(activityId: String, capture: Boolean) {
+        mainHandler.post {
+            val activity = serviceRef?.get()?.getActivity(activityId) ?: return@post
+            activity.setPointerCaptureFromCompositor(capture)
         }
     }
 

@@ -213,6 +213,8 @@ pub enum SurfaceEvent {
     FullscreenChanged { activity_id: ActivityId, fullscreen: bool },
     /// Android Back was pressed while this host's Activity was active.
     BackPressed { activity_id: ActivityId },
+    /// Android ended the Activity's pointer capture (Ctrl+Alt, focus lost).
+    PointerCaptureReleased { activity_id: ActivityId },
     /// Hardware key event from this host's Activity. The keycode is already
     /// translated to Linux evdev form by the JNI entry point.
     HardwareKey {
