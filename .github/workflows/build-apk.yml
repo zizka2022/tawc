@@ -47,13 +47,14 @@ jobs:
 
       - name: Host packages
         # python3-mako/-yaml/-packaging: Mesa's build (gfxstream-vk guest ICD).
+        # flex: Mesa-Zink's GL build (GLSL compiler), when libhybris-zink is listed.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
             git ca-certificates unzip openjdk-21-jdk-headless \
             rustup \
             build-essential make pkg-config curl libarchive-tools file \
-            meson ninja-build bison \
+            meson ninja-build bison flex \
             autoconf automake libtool libtool-bin libltdl-dev \
             perl python3 python3-libxml2 xsltproc libexpat1-dev \
             libwayland-dev libwayland-bin libwayland-egl-backend-dev \
