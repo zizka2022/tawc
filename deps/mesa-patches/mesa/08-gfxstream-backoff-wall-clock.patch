@@ -12,8 +12,11 @@ doubling up to 250 µs, and resets the backoff after each successful read.
 
 Applies unchanged to mesa-25.3.6.
 
+pocket addition: GFXSTREAM_BACKOFF_SPIN_US overrides the 2 ms spin limit,
+so the latency/CPU trade can be measured without a rebuild.
+
 diff --git a/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp b/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
-index 9eebd0d50e0..8ef9d2aef71 100644
+index 9eebd0d50e0..a2b79207c8d 100644
 --- a/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
 +++ b/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
 @@ -12,6 +12,7 @@
@@ -76,9 +79,20 @@ index 9eebd0d50e0..8ef9d2aef71 100644
  
      bool hostPinged = false;
      while (sent < sizeForRing) {
-@@ -562,22 +571,42 @@ int AddressSpaceStream::type1Write(uint32_t bufferOffset, size_t size) {
+@@ -561,23 +570,53 @@ int AddressSpaceStream::type1Write(uint32_t bufferOffset, size_t size) {
+     return 0;
  }
  
++// pocket: how long backoff() spins before it sleeps. Upstream spins 2 ms;
++// GFXSTREAM_BACKOFF_SPIN_US overrides it, to trade wake-up latency for CPU.
++static uint64_t backoffSleepThresholdNs() {
++    static const uint64_t ns = [] {
++        const char* env = getenv("GFXSTREAM_BACKOFF_SPIN_US");
++        return env && *env ? strtoull(env, nullptr, 10) * 1000ULL : 2000000ULL;
++    }();
++    return ns;
++}
++
  void AddressSpaceStream::backoff() {
 -    static const uint32_t kBackoffItersThreshold = 50000000;
 -    static const uint32_t kBackoffFactorDoublingIncrement = 50000000;
@@ -93,7 +107,7 @@ index 9eebd0d50e0..8ef9d2aef71 100644
 -            m_backoffIters = kBackoffItersThreshold;
 +    constexpr uint64_t kClockCheckStartIters = 256;
 +    constexpr uint64_t kClockSampleIntervalMask = 63;
-+    constexpr uint64_t kBackoffSleepThresholdNs = 2000000ULL;  // 2 ms
++    const uint64_t kBackoffSleepThresholdNs = backoffSleepThresholdNs();
 +    constexpr uint64_t kBackoffInitialSleepUs = 50;
 +    constexpr uint64_t kBackoffMaxSleepUs = 250;
 +    constexpr uint64_t kBackoffDoubleEverySleeps = 8;
