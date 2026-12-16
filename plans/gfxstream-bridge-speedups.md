@@ -1,8 +1,52 @@
 # gfxstream Bridge Speed-ups
 
+Status 2026-12-16: **tier 1 is done** (Mesa patches 07 and 08, CI run
+49814905824, commit 0ed740c). Results are under "Tier 1 results" below.
+Tier 2 (zero-copy) is not started. The shell stays on the CPU renderer by
+decision; the bridge is for apps that need the GPU.
+
 Status 2026-12-15: research done, nothing built yet. The bridge works for the
 Omarchy shell inside the nested Hyprland, but it costs about 3x the CPU of
 Quickshell's CPU renderer. This plan ranks the ways to make it cheaper.
+
+## Tier 1 Results (2026-12-16)
+
+Measured headless (weston `--backend=headless`, wl_shm path), old driver
+(d2d424e) vs new. Test programs: pocket-omarchy
+`spikes/omarchy/tests/gfxstream/`.
+
+| Test | Old | New |
+|---|---|---|
+| vkcube FIFO, fps | 634 (unthrottled) | 60 |
+| vkcube, % of a core: vkcube / TAWC / weston | 76 / 36 / 12 | 7 / 8 / 8 |
+| 23 ms GPU wait, guest CPU | 23 ms | 2.7 ms |
+| Swapchain recreation + 3 frames, CPU | 5.4 ms | 3.5 ms |
+| 600 recreations in a row | pass | pass, no fd leak |
+
+What changed against the plan:
+
+- **No per-image fences or deferred copies.** Qt renders on demand, so a
+  copy deferred by one frame would leave the last frame of every change
+  unshown. The present still waits once per frame, but only once; the
+  second `QueueWaitIdle` was redundant.
+- **The memory type was already right.** Patch 07 already picked
+  coherent and cached memory for the readback.
+- **The biggest win was not on the list.** FIFO pacing was broken: the old
+  wait gave up after four immediate roundtrips, so FIFO apps ran
+  unthrottled and woke the compositor four times a frame.
+- **Removing those roundtrips exposed a bug.** They were also what read the
+  Wayland socket, so an app without an event loop got no buffer releases
+  and was eventually disconnected. The WSI now reads pending events
+  itself.
+- **Waits under 2 ms still spin.** `GFXSTREAM_BACKOFF_SPIN_US` (patch 08)
+  lowers the spin limit, but 0.2-0.5 ms saved only about a quarter of the
+  CPU and added up to 0.9 ms per wait, so the default stays at 2 ms. Fixing
+  short waits needs a blocking wait (host-signalled), which is a larger
+  gfxstream change.
+
+Not yet tested: the shell and Firefox in the nested Hyprland with the new
+driver (the phone's screen was off). The AHB path (`tawc_gfxstream`) shares
+the pacing change but was not measured either.
 
 ## Where We Are
 
@@ -157,7 +201,7 @@ assets (CI run 49559023041) need an install anyway.
 
 ## Open Decisions
 
-- **Shell renderer default.** The recommendation is to keep the shell on CPU.
+- **Shell renderer default.** Decided 2026-12-16: the shell stays on CPU.
   Its CPU renderer is cheap, and the bridge matters more for heavy apps
   (Firefox through Zink, games). Revisit after tier 1 and a long real-use
   soak, remembering that Turnip passed 160 windows and then died in real use.
