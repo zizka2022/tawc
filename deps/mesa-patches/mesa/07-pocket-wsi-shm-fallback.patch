@@ -40,7 +40,9 @@ Cheaper presents (2026-12-16):
   pool and idle wl_shm pools when they are big enough. Qt recreates the
   swapchain on every resize and scale change. Presenting or acquiring on
   a retired swapchain returns VK_ERROR_OUT_OF_DATE_KHR, as Mesa's WSI
-  does.
+  does. With no free wl_shm buffer, sync with the compositor before
+  making a new pool: an unthrottled client otherwise overflows
+  libwayland's fd queue (seen with 600 quick swapchain recreations).
 
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
@@ -642,7 +644,7 @@ Cheaper presents (2026-12-16):
  
      drain_releases(sc);
  
-@@ -708,26 +1119,140 @@ uint32_t drm_fourcc_from_vk(VkFormat fmt) {
+@@ -708,26 +1119,146 @@ uint32_t drm_fourcc_from_vk(VkFormat fmt) {
  
  }  // anonymous namespace
  
@@ -761,8 +763,11 @@ Cheaper presents (2026-12-16):
 +        device->vk.dispatch_table.InvalidateMappedMemoryRanges(device_handle, 1, &range);
 +    }
 +
-+    // A wl_shm buffer the compositor has released; make one when all are
-+    // busy (bounded), waiting on the compositor as a last resort.
++    // A wl_shm buffer the compositor has released. With two or more slots
++    // and none free, first sync with the compositor to collect releases:
++    // each new pool sends an fd, and a client that outruns the compositor
++    // overflows libwayland's fd queue, which kills the connection. Make a
++    // new slot (bounded) only if that frees none.
 +    const size_t kMaxSlots = sc->images.size() + 2;
 +    shm_slot* slot = nullptr;
 +    for (int attempt = 0; attempt < 3 && !slot; attempt++) {
@@ -773,12 +778,15 @@ Cheaper presents (2026-12-16):
 +                break;
 +            }
 +        }
-+        if (!slot && sc->shm_slots.size() < kMaxSlots) {
++        if (slot) break;
++        if (sc->shm_slots.size() < kMaxSlots && (sc->shm_slots.size() < 2 || attempt > 0)) {
 +            slot = create_shm_slot(sc);
 +            if (!slot) return nullptr;
 +            sc->shm_slots.push_back(slot);
++            wl_display_flush(sc->display);  // send the pool's fd now
++            break;
 +        }
-+        if (!slot && wl_display_roundtrip_queue(sc->display, sc->queue) < 0) break;
++        if (wl_display_roundtrip_queue(sc->display, sc->queue) < 0) break;
 +    }
 +    if (!slot) return nullptr;
 +
@@ -799,7 +807,7 @@ Cheaper presents (2026-12-16):
  
  }  // anonymous namespace
  
-@@ -746,75 +1271,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
+@@ -746,75 +1277,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
      }
      // The Wayland protocol carries no GPU fence, so don't let the
      // compositor sample the AHB until gfxstream has finished the queue work.
