@@ -40,9 +40,13 @@ Cheaper presents (2026-12-16):
   pool and idle wl_shm pools when they are big enough. Qt recreates the
   swapchain on every resize and scale change. Presenting or acquiring on
   a retired swapchain returns VK_ERROR_OUT_OF_DATE_KHR, as Mesa's WSI
-  does. With no free wl_shm buffer, sync with the compositor before
-  making a new pool: an unthrottled client otherwise overflows
-  libwayland's fd queue (seen with 600 quick swapchain recreations).
+  does.
+- The old roundtrips were also what read the socket. Without them, an
+  app with no event loop never received wl_buffer.release: every frame
+  made a new shm pool and the compositor dropped the client once its
+  unread events filled the buffer. Acquire and present now read pending
+  events without blocking; with no free wl_shm buffer, present syncs
+  with the compositor once before making a new pool.
 
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
@@ -107,7 +111,7 @@ Cheaper presents (2026-12-16):
      }
  }
  
-@@ -211,6 +243,108 @@ const struct wl_registry_listener kRegistryListener = {
+@@ -211,6 +243,126 @@ const struct wl_registry_listener kRegistryListener = {
      registry_global_remove,
  };
  
@@ -181,6 +185,24 @@ Cheaper presents (2026-12-16):
 +    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 +}
 +
++// Reads whatever the compositor has sent without blocking, and dispatches
++// our queue. Buffer releases only arrive when someone reads the socket; an
++// app that renders without an event loop never does, and the compositor
++// then drops it once its unread events fill the buffer.
++void read_pending(wsi_conn* conn) {
++    while (wl_display_prepare_read_queue(conn->display, conn->queue) != 0) {
++        if (wl_display_dispatch_queue_pending(conn->display, conn->queue) < 0) return;
++    }
++    wl_display_flush(conn->display);
++    struct pollfd pfd = {wl_display_get_fd(conn->display), POLLIN, 0};
++    if (poll(&pfd, 1, 0) > 0) {
++        wl_display_read_events(conn->display);
++    } else {
++        wl_display_cancel_read(conn->display);
++    }
++    wl_display_dispatch_queue_pending(conn->display, conn->queue);
++}
++
 +// Waits until the last frame callback fires, at most `timeout_ms`. Sleeps
 +// in poll(); safe while other threads read the same wl_display. A surface
 +// the compositor doesn't draw (hidden, other workspace) never gets one, so
@@ -216,7 +238,7 @@ Cheaper presents (2026-12-16):
  }  // anonymous namespace
  
  // ---------------------------------------------------------------------------
-@@ -229,6 +363,16 @@ struct gfxstream_vk_swapchain_image {
+@@ -229,6 +381,16 @@ struct gfxstream_vk_swapchain_image {
      VirtGpuResourcePtr blob;
  };
  
@@ -233,7 +255,7 @@ Cheaper presents (2026-12-16):
  struct gfxstream_vk_swapchain {
      struct vk_object_base base;
  
-@@ -244,14 +388,31 @@ struct gfxstream_vk_swapchain {
+@@ -244,14 +406,31 @@ struct gfxstream_vk_swapchain {
      // event queue so release handling does not consume app events.
      struct wl_display* display = nullptr;          // shared with the app -- borrowed
      struct wl_surface* surface = nullptr;          // ditto
@@ -269,7 +291,7 @@ Cheaper presents (2026-12-16):
  };
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(gfxstream_vk_swapchain, base, VkSwapchainKHR,
-@@ -471,6 +632,243 @@ VkResult allocate_swapchain_image(gfxstream_vk_device* device,
+@@ -471,6 +650,243 @@ VkResult allocate_swapchain_image(gfxstream_vk_device* device,
      return VK_SUCCESS;
  }
  
@@ -482,7 +504,7 @@ Cheaper presents (2026-12-16):
 +    old->cmd_pool = VK_NULL_HANDLE;
 +    old->cmd = VK_NULL_HANDLE;
 +
-+    wl_display_dispatch_queue_pending(sc->display, sc->queue);  // releases
++    read_pending(sc->conn);  // releases
 +    std::vector<shm_slot*> keep;
 +    for (shm_slot* slot : old->shm_slots) {
 +        if (!slot->busy && slot->size >= bytes && make_shm_buffer(sc, slot)) {
@@ -513,7 +535,7 @@ Cheaper presents (2026-12-16):
  void free_swapchain_image(gfxstream_vk_device* device, gfxstream_vk_swapchain_image* img) {
      if (img->wl_buffer) {
          wl_buffer_destroy(img->wl_buffer);
-@@ -516,43 +914,54 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
+@@ -516,43 +932,54 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
      sc->surface = surface->icd.surface;
      pthread_mutex_init(&sc->mutex, nullptr);
  
@@ -597,7 +619,7 @@ Cheaper presents (2026-12-16):
          sc->~gfxstream_vk_swapchain();
          vk_object_free(&device->vk, pAllocator, sc);
          return VK_ERROR_INITIALIZATION_FAILED;
-@@ -564,14 +973,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
+@@ -564,14 +991,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
  
      sc->images.resize(image_count);
      for (uint32_t i = 0; i < image_count; i++) {
@@ -622,7 +644,7 @@ Cheaper presents (2026-12-16):
              sc->~gfxstream_vk_swapchain();
              vk_object_free(&device->vk, pAllocator, sc);
              return res;
-@@ -590,11 +1003,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL gfxstream_vk_DestroySwapchainKHR(
+@@ -590,11 +1021,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL gfxstream_vk_DestroySwapchainKHR(
  
      for (auto& img : sc->images) free_swapchain_image(device, &img);
      sc->images.clear();
@@ -636,7 +658,16 @@ Cheaper presents (2026-12-16):
  
      pthread_mutex_destroy(&sc->mutex);
  
-@@ -653,6 +1063,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_AcquireNextImageKHR(
+@@ -620,7 +1048,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_GetSwapchainImagesKHR(
+ namespace {
+ 
+ void drain_releases(gfxstream_vk_swapchain* sc) {
+-    wl_display_dispatch_queue_pending(sc->display, sc->queue);
++    read_pending(sc->conn);
+ }
+ 
+ uint32_t pick_free_image(gfxstream_vk_swapchain* sc) {
+@@ -653,6 +1081,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_AcquireNextImageKHR(
      VkFence fence, uint32_t* pImageIndex) {
      VK_FROM_HANDLE(gfxstream_vk_device, device, _device);
      gfxstream_vk_swapchain* sc = gfxstream_vk_swapchain_from_handle(_swapchain);
@@ -644,7 +675,7 @@ Cheaper presents (2026-12-16):
  
      drain_releases(sc);
  
-@@ -708,26 +1119,146 @@ uint32_t drm_fourcc_from_vk(VkFormat fmt) {
+@@ -708,26 +1137,146 @@ uint32_t drm_fourcc_from_vk(VkFormat fmt) {
  
  }  // anonymous namespace
  
@@ -771,7 +802,7 @@ Cheaper presents (2026-12-16):
 +    const size_t kMaxSlots = sc->images.size() + 2;
 +    shm_slot* slot = nullptr;
 +    for (int attempt = 0; attempt < 3 && !slot; attempt++) {
-+        wl_display_dispatch_queue_pending(sc->display, sc->queue);
++        read_pending(sc->conn);
 +        for (shm_slot* s : sc->shm_slots) {
 +            if (!s->busy) {
 +                slot = s;
@@ -807,7 +838,7 @@ Cheaper presents (2026-12-16):
  
  }  // anonymous namespace
  
-@@ -746,75 +1277,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
+@@ -746,75 +1295,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
      }
      // The Wayland protocol carries no GPU fence, so don't let the
      // compositor sample the AHB until gfxstream has finished the queue work.
