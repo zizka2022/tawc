@@ -1,15 +1,24 @@
 From: pocket
 Origin: upstream, backport of Mesa ee0087c929f29cefb40c3a62fb5c3799c116b54a
-        (2026-10-14, "gfxstream: Enable VK_EXT_robustness2").
-        Drop this patch when the Mesa pin reaches that commit.
+        (2026-10-14, "gfxstream: Enable VK_EXT_robustness2"), plus a codegen
+        fix of our own. Drop this patch when the Mesa pin reaches that commit
+        (upstream's codegen generates the structs by then).
 
 Zink refuses a device without robustness2's nullDescriptor ("Zink
 requires the nullDescriptor feature of KHR/EXT robustness2"), so GL over
-the bridge (Zink on gfxstream-vk) failed at screen creation. 25.3.6
-already marshals the robustness2 structs (codegen SUPPORTED_FEATURES);
-only the guest's device extension allowlist left it out. The host
-gfxstream pin passes the extension through and enables it on the
-device. The Adreno 830 driver reports nullDescriptor = true.
+the bridge (Zink on gfxstream-vk) failed at screen creation.
+
+- The guest's device extension allowlist left VK_EXT_robustness2 out
+  (upstream ee0087c9 adds it).
+- 25.3.6's codegen lists VK_EXT_robustness2, but its vk.xml has the
+  structs promoted to VK_KHR_robustness2, so the EXT names are only
+  aliases of KHR marshaling functions that were never generated. The
+  struct was dropped from every pNext chain: vkGetPhysicalDeviceFeatures2
+  reported all robustness2 features false. Listing VK_KHR_robustness2
+  generates them; it changes only the struct marshaling files.
+
+The host gfxstream pin passes the extension through and enables it on
+the device. The Adreno 830 driver reports nullDescriptor = true.
 
 diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
 index b27a516961f..304269b3f7d 100644
@@ -23,3 +32,15 @@ index b27a516961f..304269b3f7d 100644
          "VK_EXT_custom_border_color",
          "VK_EXT_shader_stencil_export",
          "VK_KHR_image_format_list",
+diff --git a/src/gfxstream/codegen/scripts/cerealgenerator.py b/src/gfxstream/codegen/scripts/cerealgenerator.py
+index 2b6a3c7a129..c13a53c2b45 100644
+--- a/src/gfxstream/codegen/scripts/cerealgenerator.py
++++ b/src/gfxstream/codegen/scripts/cerealgenerator.py
+@@ -75,6 +75,7 @@ SUPPORTED_FEATURES = [
+     "VK_KHR_descriptor_update_template",
+     "VK_EXT_depth_clip_enable",
+     "VK_EXT_robustness2",
++    "VK_KHR_robustness2",
+     "VK_KHR_multiview",
+     # see aosp/2736079 + b/268351352
+     "VK_EXT_swapchain_maintenance1",
