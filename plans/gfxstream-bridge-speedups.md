@@ -44,9 +44,21 @@ What changed against the plan:
   short waits needs a blocking wait (host-signalled), which is a larger
   gfxstream change.
 
-Not yet tested: the shell and Firefox in the nested Hyprland with the new
-driver (the phone's screen was off). The AHB path (`tawc_gfxstream`) shares
-the pacing change but was not measured either.
+In the nested Hyprland (2026-12-16 evening), same day, old vs new:
+
+| Test | Old | New |
+|---|---|---|
+| vkcube, % of a core: vkcube / TAWC | 56-61 / 23-26 | 7 / 10 |
+| Shell scale-flip 40, CPU: shell / TAWC | 10.8 s / 8.6 s | 7.2-7.6 s / 4.3-4.6 s |
+| Shell window-soak 80, shell CPU | 15 s | 9-11 s |
+
+Scale-flip 40 and window-soak 80 passed twice each on the new driver, with
+no kills. Hyprland spends about 30% of a core showing a 60 fps 800x800
+bridge window with either driver (1% at idle): the wl_shm upload, which is
+tier 2's target.
+
+Not yet tested: Firefox (needs Zink), and the AHB path (`tawc_gfxstream`),
+which shares the pacing change.
 
 ## Where We Are
 
