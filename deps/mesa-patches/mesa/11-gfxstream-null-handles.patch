@@ -1,0 +1,57 @@
+From: pocket
+Origin: own (upstream fixed the template path differently, in Mesa
+        6abfa73b "gfxstream: handle null in batched descriptor handling")
+
+gfxstream: accept VK_NULL_HANDLE buffers where robustness2 allows them.
+
+With robustness2's nullDescriptor (patch 09), Zink writes VK_NULL_HANDLE
+into buffer descriptors and vertex buffer bindings. The guest unwraps
+each VkBuffer to its host handle without a null check, so GL over the
+bridge crashed in the first eglSwapBuffers, in
+ResourceTracker::on_vkUpdateDescriptorSetWithTemplate.
+
+- ResourceTracker: the template update unwraps a null buffer to null.
+- codegen (functable.py): the generated entrypoints unwrap handles in
+  arrays and struct members as `x ? x->internal_object : VK_NULL_HANDLE`,
+  as they already did for plain parameters (48 places, e.g.
+  vkCmdBindVertexBuffers).
+
+diff --git a/src/gfxstream/codegen/scripts/cereal/functable.py b/src/gfxstream/codegen/scripts/cereal/functable.py
+index 2979db8215c..29ef5be629f 100644
+--- a/src/gfxstream/codegen/scripts/cereal/functable.py
++++ b/src/gfxstream/codegen/scripts/cereal/functable.py
+@@ -421,7 +421,8 @@ class VulkanFuncTable(VulkanWrapperGenerator):
+                     if member.isOptional:
+                         cgen.beginIf(replaceName)
+                     gfxstreamObject = genVkFromHandle(member, replaceName)
+-                    cgen.stmt("%s = %s->%s" % (replaceName, gfxstreamObject, INTERNAL_OBJECT_NAME))
++                    # pocket: VK_NULL_HANDLE is valid here with robustness2's nullDescriptor
++                    cgen.stmt("%s = %s ? %s->%s : VK_NULL_HANDLE" % (replaceName, gfxstreamObject, gfxstreamObject, INTERNAL_OBJECT_NAME))
+                     if member.isOptional:
+                         cgen.endIf()
+ 
+@@ -439,7 +440,8 @@ class VulkanFuncTable(VulkanWrapperGenerator):
+                     genInternalCompoundType(param, ("%s[%s]" % (outArrayName, loopVar)), "%s[%s]" % (inArrayName, loopVar), loopVar)
+                 else:
+                     gfxstreamObject = genVkFromHandle(param, "%s[%s]" % (inArrayName, loopVar))
+-                    cgen.stmt("%s[%s] = %s->%s" % (outArrayName, loopVar, gfxstreamObject, INTERNAL_OBJECT_NAME))
++                    # pocket: null vertex buffers etc. are valid with robustness2's nullDescriptor
++                    cgen.stmt("%s[%s] = %s ? %s->%s : VK_NULL_HANDLE" % (outArrayName, loopVar, gfxstreamObject, gfxstreamObject, INTERNAL_OBJECT_NAME))
+                 if param.isOptional:
+                     cgen.endIf()
+                 cgen.endFor()
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 304269b3f7d..7243f3a0c1a 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -6891,7 +6891,9 @@ void ResourceTracker::on_vkUpdateDescriptorSetWithTemplate(
+                 VkDescriptorBufferInfo* internalBufferInfo =
+                     (VkDescriptorBufferInfo*)(((uint8_t*)bufferInfos) + currBufferInfoOffset);
+                 VK_FROM_HANDLE(gfxstream_vk_buffer, gfxstream_buffer, internalBufferInfo->buffer);
+-                internalBufferInfo->buffer = gfxstream_buffer->internal_object;
++                // pocket: VK_NULL_HANDLE is valid with robustness2's nullDescriptor (Zink).
++                internalBufferInfo->buffer =
++                    gfxstream_buffer ? gfxstream_buffer->internal_object : VK_NULL_HANDLE;
+ #endif
+                 currBufferInfoOffset += sizeof(VkDescriptorBufferInfo);
+             }
