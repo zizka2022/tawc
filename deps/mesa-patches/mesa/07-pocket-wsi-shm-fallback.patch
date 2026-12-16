@@ -25,19 +25,40 @@ it Qt Quick's Vulkan RHI found no present queue.
 The registry state now lives in the swapchain: its listeners outlive
 swapchain creation, so a stack copy was read after return.
 
+Cheaper presents (2026-12-16):
+- wl_shm swapchains skip the QueueWaitIdle at the top of
+  vkQueuePresentKHR; they already wait after their readback copy, so
+  each frame paid two host round trips.
+- FIFO pacing works like Mesa's Wayland WSI: wait (in poll, at most
+  100 ms) for the frame callback of the previous frame before showing
+  the next. The old wait gave up after four immediate roundtrips, so
+  FIFO apps ran unthrottled (vkcube ~270 fps) and woke the compositor
+  four times per frame.
+- A swapchain created with oldSwapchain shares the retired one's Wayland
+  connection (event queue, registry, tawc_gfxstream, wl_shm: two
+  compositor roundtrips saved) and takes its readback buffer, command
+  pool and idle wl_shm pools when they are big enough. Qt recreates the
+  swapchain on every resize and scale change. Presenting or acquiring on
+  a retired swapchain returns VK_ERROR_OUT_OF_DATE_KHR, as Mesa's WSI
+  does.
+
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_tawc_wsi.cpp
-@@ -18,6 +18,9 @@
+@@ -17,7 +17,13 @@
+  * AHB-backed because of the import structure.
   */
  
++#include <errno.h>
++#include <poll.h>
  #include <pthread.h>
 +#include <stdlib.h>
 +#include <sys/mman.h>
++#include <time.h>
 +#include <unistd.h>
  #include <wayland-client.h>
  
  #include <algorithm>
-@@ -108,6 +111,15 @@
+@@ -108,6 +114,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_GetPhysicalDeviceSurfaceS
      return VK_SUCCESS;
  }
  
@@ -53,7 +74,7 @@ swapchain creation, so a stack copy was read after return.
  extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_GetPhysicalDeviceSurfaceCapabilitiesKHR(
      VkPhysicalDevice /*physicalDevice*/, VkSurfaceKHR /*_surface*/,
      VkSurfaceCapabilitiesKHR* pSurfaceCapabilities) {
-@@ -192,6 +204,19 @@
+@@ -192,6 +207,19 @@ namespace {
  
  struct registry_state {
      struct tawc_gfxstream* tawc = nullptr;
@@ -73,7 +94,7 @@ swapchain creation, so a stack copy was read after return.
  };
  
  void registry_global(void* data, struct wl_registry* registry, uint32_t name,
-@@ -200,6 +225,10 @@
+@@ -200,6 +228,10 @@ void registry_global(void* data, struct wl_registry* registry, uint32_t name,
      if (!std::strcmp(interface, "tawc_gfxstream")) {
          st->tawc = static_cast<struct tawc_gfxstream*>(
              wl_registry_bind(registry, name, &tawc_gfxstream_interface, 1));
@@ -84,7 +105,116 @@ swapchain creation, so a stack copy was read after return.
      }
  }
  
-@@ -229,6 +258,15 @@
+@@ -211,6 +243,108 @@ const struct wl_registry_listener kRegistryListener = {
+     registry_global_remove,
+ };
+ 
++// pocket: the Wayland side of a surface's swapchains. Creating it costs
++// two roundtrips to the compositor, so a swapchain created with
++// oldSwapchain (Qt does this on every resize) shares the old one's
++// instead. Refcounted: a retired swapchain keeps its reference until it is
++// destroyed, because its wl_buffers live on `queue`.
++struct wsi_conn {
++    std::atomic<int> refs{1};
++    struct wl_display* display = nullptr;          // borrowed from the app
++    struct wl_surface* surface = nullptr;          // ditto
++    struct wl_event_queue* queue = nullptr;        // owned
++    struct wl_display* display_wrapper = nullptr;  // proxy on `queue`
++    struct wl_registry* registry = nullptr;        // owned
++    registry_state regst;                          // owns tawc and shm
++    // FIFO pacing: the frame callback requested with the last commit.
++    struct wl_callback* frame_cb = nullptr;
++};
++
++void conn_unref(wsi_conn* conn) {
++    if (!conn || --conn->refs > 0) return;
++    if (conn->frame_cb) wl_callback_destroy(conn->frame_cb);
++    if (conn->regst.tawc) tawc_gfxstream_destroy(conn->regst.tawc);
++    if (conn->regst.shm) wl_shm_destroy(conn->regst.shm);
++    if (conn->registry) wl_registry_destroy(conn->registry);
++    if (conn->display_wrapper) wl_proxy_wrapper_destroy(conn->display_wrapper);
++    if (conn->queue) wl_event_queue_destroy(conn->queue);
++    delete conn;
++}
++
++wsi_conn* conn_create(struct wl_display* display, struct wl_surface* surface) {
++    auto* conn = new (std::nothrow) wsi_conn();
++    if (!conn) return nullptr;
++    conn->display = display;
++    conn->surface = surface;
++    conn->queue = wl_display_create_queue(display);
++    if (conn->queue) {
++        conn->display_wrapper =
++            static_cast<struct wl_display*>(wl_proxy_create_wrapper(display));
++    }
++    if (conn->display_wrapper) {
++        wl_proxy_set_queue((struct wl_proxy*)conn->display_wrapper, conn->queue);
++        conn->registry = wl_display_get_registry(conn->display_wrapper);
++    }
++    if (!conn->registry) {
++        mesa_loge("tawc_wsi: failed to set up the Wayland event queue");
++        conn_unref(conn);
++        return nullptr;
++    }
++    wl_registry_add_listener(conn->registry, &kRegistryListener, &conn->regst);
++    wl_display_roundtrip_queue(display, conn->queue);
++    // wl_shm.format events arrive after the bind above.
++    if (conn->regst.shm) wl_display_roundtrip_queue(display, conn->queue);
++    return conn;
++}
++
++void frame_done(void* data, struct wl_callback* callback, uint32_t /*time*/) {
++    auto* conn = static_cast<wsi_conn*>(data);
++    wl_callback_destroy(callback);
++    conn->frame_cb = nullptr;
++}
++
++const struct wl_callback_listener kFrameListener = {
++    frame_done,
++};
++
++int64_t now_ms() {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++// Waits until the last frame callback fires, at most `timeout_ms`. Sleeps
++// in poll(); safe while other threads read the same wl_display. A surface
++// the compositor doesn't draw (hidden, other workspace) never gets one, so
++// on timeout the callback is dropped and the app renders at that rate.
++void wait_for_frame(wsi_conn* conn, int timeout_ms) {
++    const int64_t deadline = now_ms() + timeout_ms;
++    while (conn->frame_cb) {
++        if (wl_display_dispatch_queue_pending(conn->display, conn->queue) < 0) break;
++        if (!conn->frame_cb) break;
++        if (wl_display_prepare_read_queue(conn->display, conn->queue) != 0) continue;
++        wl_display_flush(conn->display);
++        const int64_t left = deadline - now_ms();
++        if (left <= 0) {
++            wl_display_cancel_read(conn->display);
++            break;
++        }
++        struct pollfd pfd = {wl_display_get_fd(conn->display), POLLIN, 0};
++        const int ret = poll(&pfd, 1, (int)left);
++        if (ret <= 0) {
++            wl_display_cancel_read(conn->display);
++            if (ret < 0 && errno == EINTR) continue;
++            if (ret < 0) break;
++            continue;  // timed out: the deadline check above ends the loop
++        }
++        if (wl_display_read_events(conn->display) < 0) break;
++    }
++    if (conn->frame_cb) {
++        wl_callback_destroy(conn->frame_cb);
++        conn->frame_cb = nullptr;
++    }
++}
++
+ }  // anonymous namespace
+ 
+ // ---------------------------------------------------------------------------
+@@ -229,6 +363,16 @@ struct gfxstream_vk_swapchain_image {
      VirtGpuResourcePtr blob;
  };
  
@@ -92,21 +222,36 @@ swapchain creation, so a stack copy was read after return.
 +// wl_buffer listener's data pointer stays put.
 +struct shm_slot {
 +    struct wl_buffer* buffer = nullptr;
++    struct wl_shm_pool* pool = nullptr;  // kept, to remake `buffer` at a new size
 +    void* map = nullptr;
-+    size_t size = 0;
++    size_t size = 0;  // pool capacity
 +    bool busy = false;
 +};
 +
  struct gfxstream_vk_swapchain {
      struct vk_object_base base;
  
-@@ -252,6 +290,22 @@
+@@ -244,14 +388,31 @@ struct gfxstream_vk_swapchain {
+     // event queue so release handling does not consume app events.
+     struct wl_display* display = nullptr;          // shared with the app -- borrowed
+     struct wl_surface* surface = nullptr;          // ditto
+-    struct wl_event_queue* queue = nullptr;        // owned
+-    struct wl_display* display_wrapper = nullptr;  // proxy on `queue`
+-    struct wl_registry* registry = nullptr;        // owned
+-    struct tawc_gfxstream* tawc = nullptr;         // owned
++    // pocket: queue, tawc and shm are borrowed from `conn`, which a
++    // swapchain created with this one as oldSwapchain shares.
++    wsi_conn* conn = nullptr;                      // one reference
++    struct wl_event_queue* queue = nullptr;
++    struct tawc_gfxstream* tawc = nullptr;
++    bool retired = false;  // replaced via oldSwapchain: present/acquire fail
+ 
      pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
  
      std::vector<gfxstream_vk_swapchain_image> images;
 +
 +    // pocket: wl_shm fallback state, used when `tawc` is null.
-+    struct wl_shm* shm = nullptr;  // owned
++    struct wl_shm* shm = nullptr;
 +    uint32_t shm_format = WL_SHM_FORMAT_ARGB8888;
 +    bool shm_swizzle = true;  // RGBA -> BGRA while copying
 +    std::vector<struct shm_slot*> shm_slots;
@@ -117,13 +262,12 @@ swapchain creation, so a stack copy was read after return.
 +    VkDeviceMemory readback_memory = VK_NULL_HANDLE;
 +    void* readback_map = nullptr;
 +    bool readback_coherent = false;
-+    VkDeviceSize readback_size = 0;
-+    // Outlives creation: the registry and wl_shm listeners point at it.
-+    registry_state regst;
++    VkDeviceSize readback_size = 0;      // bytes this swapchain copies
++    VkDeviceSize readback_capacity = 0;  // bytes allocated (may be larger, when inherited)
  };
  
  VK_DEFINE_NONDISP_HANDLE_CASTS(gfxstream_vk_swapchain, base, VkSwapchainKHR,
-@@ -471,6 +525,192 @@
+@@ -471,6 +632,243 @@ VkResult allocate_swapchain_image(gfxstream_vk_device* device,
      return VK_SUCCESS;
  }
  
@@ -252,6 +396,7 @@ swapchain creation, so a stack copy was read after return.
 +    allocInfo.memoryTypeIndex = memType;
 +    res = gfxstream_vk_AllocateMemory(device_handle, &allocInfo, nullptr, &sc->readback_memory);
 +    if (res != VK_SUCCESS) return res;
++    sc->readback_capacity = sc->readback_size;
 +    res = device->vk.dispatch_table.BindBufferMemory(device_handle, sc->readback, sc->readback_memory, 0);
 +    if (res != VK_SUCCESS) return res;
 +    return device->vk.dispatch_table.MapMemory(device_handle, sc->readback_memory, 0, VK_WHOLE_SIZE, 0,
@@ -265,6 +410,25 @@ swapchain creation, so a stack copy was read after return.
 +const struct wl_buffer_listener kShmBufferListener = {
 +    shm_buffer_release,
 +};
++
++// (Re)makes the slot's wl_buffer at the swapchain's size and format.
++bool make_shm_buffer(gfxstream_vk_swapchain* sc, shm_slot* slot) {
++    if (slot->buffer) wl_buffer_destroy(slot->buffer);
++    slot->buffer = wl_shm_pool_create_buffer(slot->pool, 0, (int32_t)sc->extent.width,
++                                             (int32_t)sc->extent.height,
++                                             (int32_t)sc->extent.width * 4, sc->shm_format);
++    if (!slot->buffer) return false;
++    wl_buffer_add_listener(slot->buffer, &kShmBufferListener, slot);
++    slot->busy = false;
++    return true;
++}
++
++void destroy_shm_slot(shm_slot* slot) {
++    if (slot->buffer) wl_buffer_destroy(slot->buffer);
++    if (slot->pool) wl_shm_pool_destroy(slot->pool);
++    if (slot->map) munmap(slot->map, slot->size);
++    delete slot;
++}
 +
 +shm_slot* create_shm_slot(gfxstream_vk_swapchain* sc) {
 +    const int32_t stride = (int32_t)sc->extent.width * 4;
@@ -280,25 +444,57 @@ swapchain creation, so a stack copy was read after return.
 +        close(fd);
 +        return nullptr;
 +    }
-+    struct wl_shm_pool* pool = wl_shm_create_pool(sc->shm, fd, (int32_t)size);
-+    close(fd);
 +    auto* slot = new shm_slot();
++    slot->pool = wl_shm_create_pool(sc->shm, fd, (int32_t)size);
++    close(fd);
 +    slot->map = map;
 +    slot->size = size;
-+    slot->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)sc->extent.width,
-+                                             (int32_t)sc->extent.height, stride, sc->shm_format);
-+    wl_shm_pool_destroy(pool);
-+    wl_buffer_add_listener(slot->buffer, &kShmBufferListener, slot);
++    if (!slot->pool || !make_shm_buffer(sc, slot)) {
++        destroy_shm_slot(slot);
++        return nullptr;
++    }
 +    return slot;
++}
++
++// pocket: Qt recreates the swapchain (with oldSwapchain) on every resize
++// and scale change. Take over the retired swapchain's readback buffer,
++// command pool and idle wl_shm pools when they are big enough, instead of
++// allocating new ones through the host.
++void inherit_shm_state(gfxstream_vk_swapchain* sc, gfxstream_vk_swapchain* old) {
++    const size_t bytes = (size_t)sc->extent.width * sc->extent.height * 4;
++    if (old->readback && old->readback_capacity >= bytes) {
++        sc->readback = old->readback;
++        sc->readback_memory = old->readback_memory;
++        sc->readback_map = old->readback_map;
++        sc->readback_coherent = old->readback_coherent;
++        sc->readback_capacity = old->readback_capacity;
++        sc->readback_size = bytes;
++        old->readback = VK_NULL_HANDLE;
++        old->readback_memory = VK_NULL_HANDLE;
++        old->readback_map = nullptr;
++        old->readback_capacity = 0;
++    }
++    sc->cmd_pool = old->cmd_pool;
++    sc->cmd_pool_family = old->cmd_pool_family;
++    sc->cmd = old->cmd;
++    old->cmd_pool = VK_NULL_HANDLE;
++    old->cmd = VK_NULL_HANDLE;
++
++    wl_display_dispatch_queue_pending(sc->display, sc->queue);  // releases
++    std::vector<shm_slot*> keep;
++    for (shm_slot* slot : old->shm_slots) {
++        if (!slot->busy && slot->size >= bytes && make_shm_buffer(sc, slot)) {
++            sc->shm_slots.push_back(slot);
++        } else {
++            keep.push_back(slot);
++        }
++    }
++    old->shm_slots.swap(keep);
 +}
 +
 +void destroy_shm_state(gfxstream_vk_device* device, gfxstream_vk_swapchain* sc) {
 +    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
-+    for (shm_slot* slot : sc->shm_slots) {
-+        if (slot->buffer) wl_buffer_destroy(slot->buffer);
-+        if (slot->map) munmap(slot->map, slot->size);
-+        delete slot;
-+    }
++    for (shm_slot* slot : sc->shm_slots) destroy_shm_slot(slot);
 +    sc->shm_slots.clear();
 +    if (sc->readback_map) device->vk.dispatch_table.UnmapMemory(device_handle, sc->readback_memory);
 +    if (sc->readback) device->vk.dispatch_table.DestroyBuffer(device_handle, sc->readback, nullptr);
@@ -309,37 +505,65 @@ swapchain creation, so a stack copy was read after return.
 +    sc->readback_memory = VK_NULL_HANDLE;
 +    sc->cmd_pool = VK_NULL_HANDLE;
 +    sc->cmd = VK_NULL_HANDLE;
-+    if (sc->shm) wl_shm_destroy(sc->shm);
-+    sc->shm = nullptr;
++    sc->readback_capacity = 0;
 +}
 +
  void free_swapchain_image(gfxstream_vk_device* device, gfxstream_vk_swapchain_image* img) {
      if (img->wl_buffer) {
          wl_buffer_destroy(img->wl_buffer);
-@@ -542,13 +782,38 @@
+@@ -516,43 +914,54 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
+     sc->surface = surface->icd.surface;
+     pthread_mutex_init(&sc->mutex, nullptr);
+ 
+-    sc->queue = wl_display_create_queue(sc->display);
+-    if (!sc->queue) {
+-        mesa_loge("tawc_wsi: failed to create wl_event_queue");
+-        sc->~gfxstream_vk_swapchain();
+-        vk_object_free(&device->vk, pAllocator, sc);
+-        return VK_ERROR_INITIALIZATION_FAILED;
++    // pocket: share the retired swapchain's Wayland connection when it is
++    // for the same surface (it must be, per spec); else make one.
++    gfxstream_vk_swapchain* old = pCreateInfo->oldSwapchain != VK_NULL_HANDLE
++                                      ? gfxstream_vk_swapchain_from_handle(pCreateInfo->oldSwapchain)
++                                      : nullptr;
++    if (old) old->retired = true;  // even if this creation fails
++    if (old && old->conn && old->conn->surface == sc->surface) {
++        sc->conn = old->conn;
++        sc->conn->refs++;
++    } else {
++        old = nullptr;
++        sc->conn = conn_create(sc->display, sc->surface);
+     }
+-    sc->display_wrapper =
+-        static_cast<struct wl_display*>(wl_proxy_create_wrapper(sc->display));
+-    if (!sc->display_wrapper) {
+-        wl_event_queue_destroy(sc->queue);
++    if (!sc->conn) {
++        pthread_mutex_destroy(&sc->mutex);
+         sc->~gfxstream_vk_swapchain();
+         vk_object_free(&device->vk, pAllocator, sc);
          return VK_ERROR_INITIALIZATION_FAILED;
      }
- 
--    registry_state regst;
-+    registry_state& regst = sc->regst;
-     wl_registry_add_listener(sc->registry, &kRegistryListener, &regst);
-     wl_display_roundtrip_queue(sc->display, sc->queue);
-     sc->tawc = regst.tawc;
--    if (!sc->tawc) {
+-    wl_proxy_set_queue((struct wl_proxy*)sc->display_wrapper, sc->queue);
+-
+-    sc->registry = wl_display_get_registry(sc->display_wrapper);
+-    if (!sc->registry) {
+-        wl_proxy_wrapper_destroy(sc->display_wrapper);
+-        wl_event_queue_destroy(sc->queue);
+-        sc->~gfxstream_vk_swapchain();
+-        vk_object_free(&device->vk, pAllocator, sc);
+-        return VK_ERROR_INITIALIZATION_FAILED;
++    sc->queue = sc->conn->queue;
++
 +    // pocket: wl_shm fallback. A compositor that is itself a tawc client
 +    // (a nested Hyprland, say) has no tawc_gfxstream, so present by
 +    // reading each image back into a wl_shm buffer. TAWC_WSI_SHM=1 forces
 +    // it on the tawc compositor too, for comparison.
++    const registry_state& regst = sc->conn->regst;
 +    const char* force_shm = getenv("TAWC_WSI_SHM");
-+    const bool use_shm = !sc->tawc || (force_shm && !std::strcmp(force_shm, "1"));
++    const bool use_shm = !regst.tawc || (force_shm && !std::strcmp(force_shm, "1"));
 +    if (use_shm && regst.shm) {
-+        if (sc->tawc) {
-+            tawc_gfxstream_destroy(sc->tawc);
-+            sc->tawc = nullptr;
-+        }
 +        sc->shm = regst.shm;
-+        regst.shm = nullptr;
-+        wl_display_roundtrip_queue(sc->display, sc->queue);  // wl_shm.format events
 +        // R8G8B8A8 in memory is DRM/wl_shm ABGR8888; without it, swizzle
 +        // into ARGB8888, which every compositor supports.
 +        const bool opaque = pCreateInfo->compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -347,25 +571,38 @@ swapchain creation, so a stack copy was read after return.
 +        sc->shm_format = sc->shm_swizzle
 +                             ? (opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888)
 +                             : (opaque ? WL_SHM_FORMAT_XBGR8888 : WL_SHM_FORMAT_ABGR8888);
-+    } else if (regst.shm) {
-+        wl_shm_destroy(regst.shm);
-+        regst.shm = nullptr;
-+    }
++        sc->readback_size = (VkDeviceSize)sc->extent.width * sc->extent.height * 4;
++        if (old && old->shm) inherit_shm_state(sc, old);
++    } else if (!use_shm) {
++        sc->tawc = regst.tawc;
+     }
+-
+-    registry_state regst;
+-    wl_registry_add_listener(sc->registry, &kRegistryListener, &regst);
+-    wl_display_roundtrip_queue(sc->display, sc->queue);
+-    sc->tawc = regst.tawc;
+-    if (!sc->tawc) {
 +    if (!sc->tawc && !sc->shm) {
          mesa_loge(
 -            "tawc_wsi: compositor doesn't advertise tawc_gfxstream. "
 +            "tawc_wsi: compositor advertises neither tawc_gfxstream nor wl_shm. "
              "This bridge build needs the tawc compositor.");
-         wl_registry_destroy(sc->registry);
-         wl_proxy_wrapper_destroy(sc->display_wrapper);
-@@ -564,11 +829,17 @@
+-        wl_registry_destroy(sc->registry);
+-        wl_proxy_wrapper_destroy(sc->display_wrapper);
+-        wl_event_queue_destroy(sc->queue);
++        conn_unref(sc->conn);
++        pthread_mutex_destroy(&sc->mutex);
+         sc->~gfxstream_vk_swapchain();
+         vk_object_free(&device->vk, pAllocator, sc);
+         return VK_ERROR_INITIALIZATION_FAILED;
+@@ -564,14 +973,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_CreateSwapchainKHR(
  
      sc->images.resize(image_count);
      for (uint32_t i = 0; i < image_count; i++) {
 -        VkResult res = allocate_swapchain_image(device, pCreateInfo, &sc->images[i]);
 +        VkResult res = sc->shm ? allocate_plain_image(device, pCreateInfo, &sc->images[i])
 +                               : allocate_swapchain_image(device, pCreateInfo, &sc->images[i]);
-+        if (res == VK_SUCCESS && sc->shm && i == image_count - 1) {
++        if (res == VK_SUCCESS && sc->shm && i == image_count - 1 && !sc->readback) {
 +            res = create_readback(device, sc);
 +            if (res != VK_SUCCESS) mesa_loge("tawc_wsi: shm: readback buffer failed: %d", res);
 +        }
@@ -374,25 +611,52 @@ swapchain creation, so a stack copy was read after return.
 +            for (uint32_t j = 0; j <= i; j++) free_swapchain_image(device, &sc->images[j]);
              sc->images.clear();
 -            tawc_gfxstream_destroy(sc->tawc);
+-            wl_registry_destroy(sc->registry);
+-            wl_proxy_wrapper_destroy(sc->display_wrapper);
+-            wl_event_queue_destroy(sc->queue);
 +            destroy_shm_state(device, sc);
-+            if (sc->tawc) tawc_gfxstream_destroy(sc->tawc);
-             wl_registry_destroy(sc->registry);
-             wl_proxy_wrapper_destroy(sc->display_wrapper);
-             wl_event_queue_destroy(sc->queue);
-@@ -590,6 +861,7 @@
++            conn_unref(sc->conn);
++            pthread_mutex_destroy(&sc->mutex);
+             sc->~gfxstream_vk_swapchain();
+             vk_object_free(&device->vk, pAllocator, sc);
+             return res;
+@@ -590,11 +1003,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL gfxstream_vk_DestroySwapchainKHR(
  
      for (auto& img : sc->images) free_swapchain_image(device, &img);
      sc->images.clear();
+-
+-    if (sc->tawc) tawc_gfxstream_destroy(sc->tawc);
+-    if (sc->registry) wl_registry_destroy(sc->registry);
+-    if (sc->display_wrapper) wl_proxy_wrapper_destroy(sc->display_wrapper);
+-    if (sc->queue) wl_event_queue_destroy(sc->queue);
 +    destroy_shm_state(device, sc);
++    conn_unref(sc->conn);
  
-     if (sc->tawc) tawc_gfxstream_destroy(sc->tawc);
-     if (sc->registry) wl_registry_destroy(sc->registry);
-@@ -731,6 +1003,142 @@
+     pthread_mutex_destroy(&sc->mutex);
+ 
+@@ -653,6 +1063,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_AcquireNextImageKHR(
+     VkFence fence, uint32_t* pImageIndex) {
+     VK_FROM_HANDLE(gfxstream_vk_device, device, _device);
+     gfxstream_vk_swapchain* sc = gfxstream_vk_swapchain_from_handle(_swapchain);
++    if (sc->retired) return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+     drain_releases(sc);
+ 
+@@ -708,26 +1119,140 @@ uint32_t drm_fourcc_from_vk(VkFormat fmt) {
  
  }  // anonymous namespace
  
-+namespace {
 +
+ namespace {
+ 
+-// Frame-callback completion glue. We request `wl_surface.frame()` after
+-// each commit and block in QueuePresentKHR for FIFO mode until it fires.
+-// Without this, the chroot has no compositor-driven pacing and apps with
+-// a frame-count exit (e.g. `vkcube --c 3000`) burn through their budget
+-// in milliseconds.
+-struct frame_callback_state {
+-    bool fired = false;
+-};
 +// pocket: wl_shm fallback present. Copies swapchain image `idx` into the
 +// readback buffer on `queue`, waits, and copies the pixels into a free
 +// wl_shm buffer. Returns the buffer to attach, or null on failure.
@@ -400,7 +664,12 @@ swapchain creation, so a stack copy was read after return.
 +    VK_FROM_HANDLE(gfxstream_vk_queue, queue, _queue);
 +    gfxstream_vk_device* device = sc->device;
 +    const VkDevice device_handle = gfxstream_vk_device_to_handle(device);
-+
+ 
+-void frame_callback_done(void* data, struct wl_callback* callback, uint32_t /*time*/) {
+-    auto* st = static_cast<frame_callback_state*>(data);
+-    st->fired = true;
+-    wl_callback_destroy(callback);
+-}
 +    const uint32_t family = queue->vk.queue_family_index;
 +    if (sc->cmd_pool && sc->cmd_pool_family != family) {
 +        device->vk.dispatch_table.DestroyCommandPool(device_handle, sc->cmd_pool, nullptr);
@@ -428,7 +697,10 @@ swapchain creation, so a stack copy was read after return.
 +            return nullptr;
 +        }
 +    }
-+
+ 
+-const struct wl_callback_listener kFrameCallbackListener = {
+-    frame_callback_done,
+-};
 +    const VkImage image = sc->images[idx].image;
 +    VkCommandBuffer cmd = sc->cmd;
 +    device->vk.dispatch_table.ResetCommandBuffer(cmd, 0);
@@ -524,13 +796,38 @@ swapchain creation, so a stack copy was read after return.
 +    slot->busy = true;
 +    return slot->buffer;
 +}
-+
-+}  // anonymous namespace
-+
- extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
-     VkQueue _queue, const VkPresentInfoKHR* pPresentInfo) {
-     if (pPresentInfo->waitSemaphoreCount > 0) {
-@@ -761,21 +1169,36 @@
+ 
+ }  // anonymous namespace
+ 
+@@ -746,75 +1271,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL gfxstream_vk_QueuePresentKHR(
+     }
+     // The Wayland protocol carries no GPU fence, so don't let the
+     // compositor sample the AHB until gfxstream has finished the queue work.
+-    VkResult wait_res = gfxstream_vk_QueueWaitIdle(_queue);
+-    if (wait_res != VK_SUCCESS) return wait_res;
++    // pocket: wl_shm swapchains wait after their readback copy instead, so
++    // skip this host round trip when no swapchain presents an AHB.
++    bool need_idle = false;
++    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++        const gfxstream_vk_swapchain* sc =
++            gfxstream_vk_swapchain_from_handle(pPresentInfo->pSwapchains[i]);
++        if (!sc->retired && !sc->shm) need_idle = true;
++    }
++    if (need_idle) {
++        VkResult wait_res = gfxstream_vk_QueueWaitIdle(_queue);
++        if (wait_res != VK_SUCCESS) return wait_res;
++    }
+ 
+     VkResult overall = VK_SUCCESS;
+     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+         gfxstream_vk_swapchain* sc =
+             gfxstream_vk_swapchain_from_handle(pPresentInfo->pSwapchains[i]);
+         const uint32_t idx = pPresentInfo->pImageIndices[i];
+-        if (idx >= sc->images.size()) {
++        if (sc->retired || idx >= sc->images.size()) {
+             overall = VK_ERROR_OUT_OF_DATE_KHR;
+             if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+             continue;
          }
          gfxstream_vk_swapchain_image& img = sc->images[idx];
  
@@ -545,6 +842,14 @@ swapchain creation, so a stack copy was read after return.
 -            overall = VK_ERROR_OUT_OF_HOST_MEMORY;
 -            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_HOST_MEMORY;
 -            continue;
++        // pocket: FIFO pacing as in Mesa's Wayland WSI: before showing a
++        // new frame, wait (sleeping) for the frame callback of the last
++        // one. Previously this blocked after each commit for at most four
++        // roundtrips, which returned long before the callback, so FIFO
++        // apps ran unthrottled and woke the compositor four times a frame.
++        const bool fifo = sc->present_mode == VK_PRESENT_MODE_FIFO_KHR;
++        if (fifo) wait_for_frame(sc->conn, 100);
++
 +        struct wl_buffer* attach = nullptr;
 +        if (sc->shm) {
 +            attach = shm_present_buffer(_queue, sc, idx);
@@ -579,4 +884,50 @@ swapchain creation, so a stack copy was read after return.
 +        wl_surface_attach(sc->surface, attach, 0, 0);
          wl_surface_damage_buffer(sc->surface, 0, 0, sc->extent.width, sc->extent.height);
  
-         // Request a frame callback before committing; in FIFO mode we
+-        // Request a frame callback before committing; in FIFO mode we
+-        // block until the compositor signals it (vsync-equivalent).
+-        // Other modes don't pace.
+-        frame_callback_state cb_state;
+-        struct wl_callback* cb = nullptr;
+-        if (sc->present_mode == VK_PRESENT_MODE_FIFO_KHR) {
+-            // The frame request must dispatch on our private queue so the
+-            // listener fires on our roundtrip below and not on the app's
+-            // event loop.
++        // Request the next frame callback on our private queue, so it
++        // fires in wait_for_frame and not on the app's event loop.
++        if (fifo && !sc->conn->frame_cb) {
+             auto* surface_proxy = static_cast<struct wl_surface*>(
+                 wl_proxy_create_wrapper(sc->surface));
+             if (surface_proxy) {
+                 wl_proxy_set_queue((struct wl_proxy*)surface_proxy, sc->queue);
+-                cb = wl_surface_frame(surface_proxy);
++                sc->conn->frame_cb = wl_surface_frame(surface_proxy);
+                 wl_proxy_wrapper_destroy(surface_proxy);
+-                if (cb) wl_callback_add_listener(cb, &kFrameCallbackListener, &cb_state);
++                if (sc->conn->frame_cb) {
++                    wl_callback_add_listener(sc->conn->frame_cb, &kFrameListener, sc->conn);
++                }
+             }
+         }
+ 
+         wl_surface_commit(sc->surface);
+         wl_display_flush(sc->display);
+ 
+-        if (cb) {
+-            // Bounded wait: we don't want to wedge if the compositor is
+-            // ill-behaved. Cap at ~16ms*4 to keep latency tolerable while
+-            // still letting the compositor drive cadence.
+-            const int kMaxRoundtrips = 4;
+-            for (int j = 0; j < kMaxRoundtrips && !cb_state.fired; j++) {
+-                if (wl_display_roundtrip_queue(sc->display, sc->queue) < 0) break;
+-            }
+-            if (!cb_state.fired) {
+-                // Timed out — destroy the proxy so future compositor
+-                // events don't dereference our stack-local state.
+-                wl_callback_destroy(cb);
+-            }
+-        }
+-
+         if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
+     }
+ 
