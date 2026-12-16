@@ -1,0 +1,71 @@
+From: pocket
+Origin: own
+
+gfxstream: send VkPhysicalDeviceFeatures2 last in the device chain.
+
+Zink (GL over the gfxstream bridge) creates its device with 18 feature
+structs, VkPhysicalDeviceFeatures2 first. The Adreno 830 driver behind
+TAWC's gfxstream host answered VK_ERROR_FEATURE_NOT_PRESENT (host log:
+"Failed to create VkDevice"), even with every feature switched off.
+The same chain works when called on the driver directly, and over the
+bridge whenever VkPhysicalDeviceFeatures2 is not ahead of the others
+(passing it as pEnabledFeatures fails too). An unsupported feature in a
+trailing VkPhysicalDeviceFeatures2 is still refused, so nothing is
+dropped. Root cause on the host side not found yet.
+
+Chain order carries no meaning, so the guest moves the struct to the
+end, on a deep copy of the app's create info.
+
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index 95824d074c9..294fb5f2829 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -10,7 +10,9 @@
+ #include "GfxStreamRenderControl.h"
+ #include "GfxStreamVulkanConnection.h"
+ #include "ResourceTracker.h"
++#include "BumpPool.h"
+ #include "VkEncoder.h"
++#include "goldfish_vk_deepcopy_guest.h"
+ #include "gfxstream_vk_entrypoints.h"
+ #include "gfxstream_vk_private.h"
+ #include "util/detect_os.h"
+@@ -609,8 +611,37 @@ VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
+             }
+         }
+ 
++        // pocket: with VkPhysicalDeviceFeatures2 ahead of other feature
++        // structs in a long chain (Zink's 18 structs), the Adreno driver
++        // behind the gfxstream host returns VK_ERROR_FEATURE_NOT_PRESENT, even
++        // with every feature off; the same chain works when called directly,
++        // and with VkPhysicalDeviceFeatures2 last. Chain order carries no
++        // meaning, so move it to the end, on a copy of the app's chain.
++        gfxstream::aemu::BumpPool chainPool;
++        VkDeviceCreateInfo* sentCreateInfo = &localCreateInfo;
++        if (vk_find_struct_const(localCreateInfo.pNext, PHYSICAL_DEVICE_FEATURES_2)) {
++            sentCreateInfo = (VkDeviceCreateInfo*)chainPool.alloc(sizeof(VkDeviceCreateInfo));
++            gfxstream::vk::deepcopy_VkDeviceCreateInfo(&chainPool, VK_STRUCTURE_TYPE_MAX_ENUM,
++                                                       &localCreateInfo, sentCreateInfo);
++            VkBaseOutStructure* prev = (VkBaseOutStructure*)sentCreateInfo;
++            VkBaseOutStructure* features2 = nullptr;
++            for (VkBaseOutStructure* s = prev->pNext; s; prev = s, s = s->pNext) {
++                if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
++                    features2 = s;
++                    prev->pNext = s->pNext;
++                    break;
++                }
++            }
++            if (features2) {
++                VkBaseOutStructure* tail = (VkBaseOutStructure*)sentCreateInfo;
++                while (tail->pNext) tail = tail->pNext;
++                tail->pNext = features2;
++                features2->pNext = nullptr;
++            }
++        }
++
+         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+-        result = vkEnc->vkCreateDevice(gfxstream_physicalDevice->internal_object, &localCreateInfo,
++        result = vkEnc->vkCreateDevice(gfxstream_physicalDevice->internal_object, sentCreateInfo,
+                                        pAllocator, &gfxstream_device->internal_object,
+                                        true /* do lock */);
+ 
